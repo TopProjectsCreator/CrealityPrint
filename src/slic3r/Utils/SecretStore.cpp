@@ -133,7 +133,13 @@ bool available()
 #if defined(_WIN32) || defined(__APPLE__)
     return true;
 #elif defined(CREALITY_USE_LIBSECRET)
-    return true;
+    // Compiled-in libsecret is not enough: a Secret Service daemon must be
+    // reachable on the session bus (headless/CI boxes often have none).
+    GError* error = nullptr;
+    SecretService* service = secret_service_get_sync(SECRET_SERVICE_NONE, nullptr, &error);
+    if (error != nullptr)
+        g_error_free(error);
+    return service != nullptr;
 #else
     return fallback_available();
 #endif
