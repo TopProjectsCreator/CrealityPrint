@@ -28,6 +28,7 @@ struct AgentResult
     bool success = false;
     std::string error;
     std::string content;
+    std::string reasoning;
     ChatJson history = ChatJson::array();
     int tool_iterations = 0;
     // Summed provider usage across every completion of this turn.
@@ -57,6 +58,7 @@ public:
     // Streaming + cancellation plumbing (defaults preserve sync behavior).
     bool stream = false;
     std::function<void(const std::string&)> on_content_delta;
+    std::function<void(const std::string&)> on_reasoning_delta;
     std::shared_ptr<const std::atomic<bool>> cancel_flag;
     Completion completion;
 

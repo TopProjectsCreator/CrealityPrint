@@ -104,11 +104,12 @@ TEST_CASE("Streamed completion parsing and accumulation", "[AIProvider]")
     using namespace Slic3r::OpenRouter;
     StreamParser parser;
     parser.Feed("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n");
-    parser.Feed("data: {\"choices\":[{\"delta\":{\"content\":\"lo\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"get_slicer_state\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n");
+    parser.Feed("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan: \",\"content\":\"lo\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"get_slicer_state\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n");
     StreamAccumulator acc;
     for (const json& event : parser.TakeEvents())
         ApplyStreamDelta(event, acc);
     CHECK(acc.content == "Hello");
+    CHECK(acc.reasoning == "plan: ");
     CHECK(acc.finish_reason == "stop");
     REQUIRE(acc.tool_calls.size() == 1);
     CHECK(acc.tool_calls.at(0).name == "get_slicer_state");

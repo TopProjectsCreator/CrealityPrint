@@ -517,6 +517,9 @@ void ApplyStreamDelta(const ValidationJson& event, StreamAccumulator& acc)
     const ValidationJson& delta = choice.at("delta");
     const std::string content = json_string(delta, "content");
     acc.content += content;
+    // Reasoning models stream thinking separately from the answer text.
+    acc.reasoning += json_string(delta, "reasoning_content");
+    acc.reasoning += json_string(delta, "reasoning");
     if (!delta.contains("tool_calls") || !delta.at("tool_calls").is_array())
         return;
     for (const ValidationJson& call : delta.at("tool_calls")) {

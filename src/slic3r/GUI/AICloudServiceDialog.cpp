@@ -18,6 +18,7 @@
 
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/ModelInstance.hpp"
 #include "libslic3r/ModelVolume.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/GCode/SmoothSpeedAndAcc.hpp"
@@ -56,14 +57,6 @@ std::string trim_copy_ai(std::string value)
     const auto is_space = [](unsigned char ch) { return std::isspace(ch) != 0; };
     value.erase(value.begin(), std::find_if_not(value.begin(), value.end(), is_space));
     value.erase(std::find_if_not(value.rbegin(), value.rend(), is_space).base(), value.end());
-    return value;
-}
-
-std::string lower_copy_ai(std::string value)
-{
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
     return value;
 }
 
@@ -110,12 +103,6 @@ const std::vector<std::string>& supported_support_types_ai()
         "tree", "normal", "tree(auto)", "tree(manual)", "normal(auto)", "normal(manual)"
     };
     return types;
-}
-
-bool supported_support_type_ai(const std::string& value)
-{
-    const auto& types = supported_support_types_ai();
-    return std::find(types.begin(), types.end(), value) != types.end();
 }
 
 constexpr const char* kAIObjectIdPrefix = "object_index:";

@@ -8496,7 +8496,7 @@ void Plater::priv::select_ai_recommendations()
         return;
     }
     if (decision.provider == Slic3r::OpenRouter::AIProviderKind::Pollinations) {
-        wxMessageBox(_L("Pollinations is the generation provider, not a recommendations provider. Use the "Generate 3D model" toolbar button to create a model."),
+        wxMessageBox(_L("Pollinations is the generation provider, not a recommendations provider. Use the Generate 3D model toolbar button to create a model."),
                      _L("AI"), wxOK | wxICON_INFORMATION, wxGetApp().mainframe);
         return;
     }
@@ -8507,6 +8507,31 @@ void Plater::priv::select_ai_recommendations()
         AICloudService::getInstance()->run();
     } else if (decision.provider == Slic3r::OpenRouter::AIProviderKind::Creality) {
         if (!Slic3r::GUI::wxGetApp().is_login()) {
+            // Creality cloud needs an account, but a configured BYOK provider
+            // must never be blocked behind one: offer it as a one-off instead
+            // of forcing the login page.
+            const auto byok = Slic3r::OpenRouter::ResolveFeatureConfig(cfg, "cloud");
+            const bool byok_usable = !byok.config.api_key.empty() && !byok.config.model.empty();
+            bool use_byok_once = false;
+            if (byok_usable) {
+                const int answer = wxMessageBox(
+                    _L("Creality cloud recommendations require a Creality login.\n\nYour configured OpenRouter provider can run the same recommendations without an account. Use OpenRouter this time?"),
+                    _L("AI Provider"), wxYES_NO | wxICON_QUESTION, wxGetApp().mainframe);
+                use_byok_once = answer == wxYES;
+            }
+            if (use_byok_once) {
+                const std::string previous_provider = cfg != nullptr ? cfg->get("ai_cloud_provider") : std::string();
+                if (cfg != nullptr) {
+                    cfg->set("ai_cloud_provider", "openrouter");
+                    cfg->save();
+                }
+                AICloudService::getInstance()->run();
+                if (cfg != nullptr) {
+                    cfg->set("ai_cloud_provider", previous_provider);
+                    cfg->save();
+                }
+                return;
+            }
             wxGetApp().swith_community_sub_page("login");
         } else {
             CommunicateWithCXCloud commWithCXCloud;

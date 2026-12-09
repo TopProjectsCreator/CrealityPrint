@@ -114,6 +114,7 @@ struct StreamToolCall
 struct StreamAccumulator
 {
     std::string content;
+    std::string reasoning;
     std::string finish_reason;
     ValidationJson usage = ValidationJson::object();
     std::map<long, StreamToolCall> tool_calls; // by stream index

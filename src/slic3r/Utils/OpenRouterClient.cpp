@@ -347,6 +347,22 @@ ChatCompletionResult ParseChatCompletion(const json& response)
         const json& message = choice.at("message");
         if (json_is_present(message, "content"))
             result.content = content_to_string(message.at("content"));
+        // Reasoning models (R1/o-series style) report thinking separately
+        // from the answer; preserve it for display instead of dropping it.
+        if (json_is_present(message, "reasoning_content") && message.at("reasoning_content").is_string())
+            result.reasoning += message.at("reasoning_content").get<std::string>();
+        if (json_is_present(message, "reasoning") && message.at("reasoning").is_string())
+            result.reasoning += message.at("reasoning").get<std::string>();
+        if (message.contains("reasoning_details") && message.at("reasoning_details").is_array()) {
+            for (const json& detail : message.at("reasoning_details")) {
+                if (!detail.is_object())
+                    continue;
+                if (detail.contains("text") && detail.at("text").is_string())
+                    result.reasoning += detail.at("text").get<std::string>();
+                else if (detail.contains("content") && detail.at("content").is_string())
+                    result.reasoning += detail.at("content").get<std::string>();
+            }
+        }
         if (json_is_present(message, "refusal")) {
             const json& refusal = message.at("refusal");
             if (refusal.is_string())
@@ -517,9 +533,12 @@ ChatCompletionResult ChatCompletionOnce(const Config& config, const ChatCompleti
                 }
                 for (const json& event : stream_parser.TakeEvents()) {
                     const size_t before = stream_acc.content.size();
+                    const size_t reasoning_before = stream_acc.reasoning.size();
                     ApplyStreamDelta(event, stream_acc);
                     if (request.on_content_delta && stream_acc.content.size() > before)
                         request.on_content_delta(stream_acc.content.substr(before));
+                    if (request.on_reasoning_delta && stream_acc.reasoning.size() > reasoning_before)
+                        request.on_reasoning_delta(stream_acc.reasoning.substr(reasoning_before));
                 }
             });
         }
@@ -548,6 +567,7 @@ ChatCompletionResult ChatCompletionOnce(const Config& config, const ChatCompleti
     if (request.stream && http_status >= 200 && http_status < 300 && (!stream_acc.content.empty() || !stream_acc.tool_calls.empty())) {
         result.success = true;
         result.content = stream_acc.content;
+        result.reasoning = stream_acc.reasoning;
         result.finish_reason = stream_acc.finish_reason;
         result.usage = stream_acc.usage;
         result.http_status = http_status;
@@ -596,6 +616,7 @@ ChatCompletionResult ChatCompletionOnce(const Config& config, const ChatCompleti
 
     result.error = ScrubSecret(result.error, trimmed.api_key);
     result.content = ScrubSecret(result.content, trimmed.api_key);
+    result.reasoning = ScrubSecret(result.reasoning, trimmed.api_key);
     result.refusal = ScrubSecret(result.refusal, trimmed.api_key);
     result.raw = ScrubSecretJson(std::move(result.raw), trimmed.api_key);
     for (auto& call : result.tool_calls) {

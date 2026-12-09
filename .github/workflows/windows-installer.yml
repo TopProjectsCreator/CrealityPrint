@@ -51,6 +51,8 @@ jobs:
       - name: Build and run unit tests
         shell: pwsh
         run: |
+          cmake -S . -B build -DSLIC3R_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { throw "reconfigure with tests failed" }
           cmake --build build --config Release --target slic3rutils_tests
           if ($LASTEXITCODE -ne 0) { throw "slic3rutils_tests build failed" }
           $tests = @(Get-ChildItem -Path build -Recurse -Filter slic3rutils_tests.exe -File)

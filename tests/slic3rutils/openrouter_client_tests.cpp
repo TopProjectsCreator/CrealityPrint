@@ -60,6 +60,14 @@ TEST_CASE("OpenRouter chat response parses content tools usage and errors", "[Op
 
     auto text = ParseChatCompletion(json::parse(R"({"choices":[{"message":{"content":"ok"}}]})"));
     CHECK(text.content == "ok");
+
+    // Reasoning is preserved separately from the answer (R1/o-series style),
+    // including the reasoning_details array shape.
+    auto reasoning = ParseChatCompletion(json::parse(
+        R"json({"choices":[{"message":{"content":"answer","reasoning_content":"thinking aloud","reasoning_details":[{"type":"reasoning.text","text":" + more"}]}}]})json"));
+    CHECK(reasoning.success);
+    CHECK(reasoning.content == "answer");
+    CHECK(reasoning.reasoning == "thinking aloud + more");
     CHECK(!ParseChatCompletion(json::parse(R"({"error":{"message":"bad"}})")).success);
     CHECK(!ParseChatCompletion(json::parse(R"({"choices":[]})")).success);
 }

@@ -563,6 +563,17 @@ void MCPChatPanel::RegisterAllHandlers()
     });
     RegisterHandler("open_login_dialog", [this](const json&) {
         CallAfter([this]() {
+            // BYOK (OpenRouter) chat needs no Creality account: never open the
+            // login flow on that path, just re-notify BYOK mode to the page.
+            auto* app_cfg = wxGetApp().app_config;
+            const auto chat_decision = Slic3r::OpenRouter::DecideAIProvider(
+                "chat",
+                app_cfg != nullptr ? app_cfg->get("ai_chat_provider") : std::string(),
+                app_cfg != nullptr ? app_cfg->get("ai_provider") : std::string());
+            if (chat_decision.provider == Slic3r::OpenRouter::AIProviderKind::OpenRouter) {
+                NotifyGatewayUser();
+                return;
+            }
             const std::string message = "{\"command\":\"trigger_login_check\"}";
             wxGetApp().handle_web_request(message);
             NotifyGatewayUser();
@@ -738,6 +749,12 @@ void MCPChatPanel::RegisterAllHandlers()
         const std::string session_id = d.value("session_id", m_cxagent_session_id);
         CancelOpenRouterChat(session_id);
         SendCommandToJS("openrouter_chat_cancelled", {{"request_id", d.value("request_id", std::string())}, {"session_id", session_id}});
+    });
+    RegisterHandler("openrouter_steer_chat", [this](const json& d) {
+        const std::string session_id = d.value("session_id", m_cxagent_session_id);
+        const json context = d.is_object() && d.contains("context") && d.at("context").is_object() ? d.at("context") : json::object();
+        SteerOpenRouterChat(d.value("request_id", std::string()), session_id, d.value("message", std::string()), context);
+        SendCommandToJS("openrouter_chat_steered", {{"request_id", d.value("request_id", std::string())}, {"session_id", session_id}});
     });
     RegisterHandler("openrouter_clear_session", [this](const json& d) {
         const std::string session_id = d.value("session_id", m_cxagent_session_id);

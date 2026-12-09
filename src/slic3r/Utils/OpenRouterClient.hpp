@@ -58,6 +58,8 @@ struct ChatCompletionRequest
     double temperature = -1.0;
     // Streamed content-delta callback (invoked on the transport thread).
     std::function<void(const std::string&)> on_content_delta;
+    // Streamed reasoning-delta callback (invoked on the transport thread).
+    std::function<void(const std::string&)> on_reasoning_delta;
     std::shared_ptr<const std::atomic<bool>> cancel_flag;
 };
 
@@ -67,6 +69,7 @@ struct ChatCompletionResult
     int http_status = 0;
     std::string error;
     std::string content;
+    std::string reasoning;
     std::string refusal;
     std::string finish_reason;
     std::vector<ToolCall> tool_calls;

@@ -22,7 +22,7 @@ json redact_json_for_log(json value)
     if (!value.is_object()) {
         // Scrub any bearer-style credential echoed inside string values, not
         // just values under sensitive-looking keys.
-        return value.is_string() ? json(AIHttp::ScrubSecretText(value.get<std::string>(), "")) : value;
+        return value.is_string() ? json(Slic3r::AIHttp::ScrubSecretText(value.get<std::string>(), "")) : value;
     }
     json out = json::object();
     for (auto it = value.begin(); it != value.end(); ++it) {

@@ -26,6 +26,7 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Utils.hpp"
 
+#include <wx/display.h>
 #include <wx/uri.h>
 #include <wx/utils.h>
 #include <wx/image.h>
@@ -56,25 +57,44 @@ namespace {
 WorkflowToolbarState s_workflow_toolbar_state;
 std::map<std::string, std::vector<json>> s_openrouter_chat_history;
 std::mutex s_openrouter_chat_history_mutex;
-std::map<std::string, std::shared_ptr<std::atomic<bool>>> s_openrouter_cancel_flags;
+std::map<std::string, std::vector<std::shared_ptr<std::atomic<bool>>>> s_openrouter_cancel_flags;
 std::mutex s_openrouter_cancel_mutex;
+std::map<std::string, std::shared_ptr<std::mutex>> s_openrouter_session_queues;
+std::mutex s_openrouter_session_mutex;
+
+// Per-session execution queue: turns for one session run one at a time, in
+// send order, instead of racing each other on shared history.
+std::shared_ptr<std::mutex> get_openrouter_session_queue(const std::string& session_id)
+{
+    std::lock_guard<std::mutex> lock(s_openrouter_session_mutex);
+    auto& slot = s_openrouter_session_queues[session_id];
+    if (!slot)
+        slot = std::make_shared<std::mutex>();
+    return slot;
+}
 
 std::shared_ptr<std::atomic<bool>> register_openrouter_cancel(const std::string& session_id)
 {
     auto flag = std::make_shared<std::atomic<bool>>(false);
     std::lock_guard<std::mutex> lock(s_openrouter_cancel_mutex);
-    const auto previous = s_openrouter_cancel_flags.find(session_id);
-    if (previous != s_openrouter_cancel_flags.end())
-        previous->second->store(true); // supersede any in-flight turn for this session
-    s_openrouter_cancel_flags[session_id] = flag;
+    s_openrouter_cancel_flags[session_id].push_back(flag);
     return flag;
 }
 
-void unregister_openrouter_cancel(const std::string& session_id, const std::shared_ptr<std::atomic<bool>>& flag)
+void unregister_openrouter_cancel(const std::string& session_id, const std::shared_ptr<const std::atomic<bool>>& flag)
 {
     std::lock_guard<std::mutex> lock(s_openrouter_cancel_mutex);
     const auto it = s_openrouter_cancel_flags.find(session_id);
-    if (it != s_openrouter_cancel_flags.end() && it->second == flag)
+    if (it == s_openrouter_cancel_flags.end())
+        return;
+    auto& flags = it->second;
+    for (auto fit = flags.begin(); fit != flags.end();) {
+        if (fit->get() == flag.get())
+            fit = flags.erase(fit);
+        else
+            ++fit;
+    }
+    if (flags.empty())
         s_openrouter_cancel_flags.erase(it);
 }
 std::string thumbnail_to_data_url_256(const Slic3r::ThumbnailData& thumbnail)
@@ -1762,6 +1782,12 @@ void MCPChatPanel::RunOpenRouterChatRequest(const std::string& request_id, const
                 SendCommandToJS("cxagent_chat_delta", {{"request_id", request_id}, {"session_id", session_id}, {"delta", delta}});
         });
     };
+    agent.on_reasoning_delta = [this, request_id, session_id](const std::string& delta) {
+        CallAfter([this, request_id, session_id, delta]() {
+            if (!m_shutting_down.load())
+                SendCommandToJS("cxagent_chat_reasoning_delta", {{"request_id", request_id}, {"session_id", session_id}, {"delta", delta}});
+        });
+    };
     agent.requires_confirmation = Slic3r::OpenRouter::CollectToolsRequiringConfirmation(raw_tools);
     // Unknown mutations fail closed; these are explicitly high impact.
     agent.always_require_confirmation = {"send_to_printer", "send_print", "print_control", "start_slice", "export_gcode", "delete_model", "delete_plate", "reset_config"};
@@ -1848,6 +1874,10 @@ void MCPChatPanel::RunOpenRouterChatRequest(const std::string& request_id, const
     };
 
     std::thread([this, request_id, session_id, user_content, system_prompt, history, config, agent, execute_tool, confirm_tool]() mutable {
+        // Serialize turns per session (queue). The lock is also captured by
+        // the completion callback below so the next queued turn cannot start
+        // before this turn's result has been delivered to the page.
+        auto queue_lock = std::make_shared<std::unique_lock<std::mutex>>(*get_openrouter_session_queue(session_id));
         Slic3r::OpenRouter::AgentResult result;
         std::string error;
         try {
@@ -1871,7 +1901,7 @@ void MCPChatPanel::RunOpenRouterChatRequest(const std::string& request_id, const
         error = Slic3r::OpenRouter::ScrubSecret(error, secret);
         std::string output = Slic3r::OpenRouter::ScrubSecret(result.content, secret);
 
-        CallAfter([this, request_id, session_id, output, error, result, agent]() {
+        CallAfter([this, request_id, session_id, output, error, result, agent, queue_lock]() {
             unregister_openrouter_cancel(session_id, agent.cancel_flag);
             if (!error.empty()) {
                 SendCommandToJS("cxagent_chat_error", {{"request_id", request_id}, {"message", error}});
@@ -1890,6 +1920,7 @@ void MCPChatPanel::RunOpenRouterChatRequest(const std::string& request_id, const
                 {"choices", json::array({{{"message", assistant}, {"finish_reason", "stop"}}})},
                 {"openrouter", true},
                 {"usage", result.usage},
+                {"reasoning", result.reasoning},
             };
             SendCommandToJS("cxagent_chat_response", {
                 {"request_id", request_id}, {"status_code", 200}, {"response", response}
@@ -1900,10 +1931,27 @@ void MCPChatPanel::RunOpenRouterChatRequest(const std::string& request_id, const
 
 void MCPChatPanel::CancelOpenRouterChat(const std::string& session_id)
 {
+    // Stop semantics: flag every running and queued turn for this session.
     std::lock_guard<std::mutex> lock(s_openrouter_cancel_mutex);
     const auto it = s_openrouter_cancel_flags.find(session_id);
-    if (it != s_openrouter_cancel_flags.end())
-        it->second->store(true);
+    if (it != s_openrouter_cancel_flags.end()) {
+        for (const auto& flag : it->second)
+            flag->store(true);
+    }
+}
+
+void MCPChatPanel::SteerOpenRouterChat(const std::string& request_id, const std::string& session_id,
+                                       const std::string& message, const nlohmann::json& context)
+{
+    // Steering: interrupt the in-flight turn, then queue the new instruction
+    // behind it (per-session queue serializes execution).
+    CancelOpenRouterChat(session_id);
+    if (!message.empty()) {
+        const std::string effective_request_id = request_id.empty()
+            ? "steer-" + std::to_string(static_cast<long long>(std::time(nullptr)))
+            : request_id;
+        RunOpenRouterChatRequest(effective_request_id, session_id, message, context);
+    }
 }
 
 void MCPChatPanel::ClearOpenRouterSession(const std::string& session_id)
@@ -2935,6 +2983,29 @@ void MCPChatPanel::NotifyGatewayUser(bool send_empty_user)
     
     // 直接使用现成的函数获取创想云URL
     std::string crealitycloud_url = Slic3r::GUI::get_cloud_api_url();
+
+    // BYOK (OpenRouter) chat must not depend on a Creality account: never
+    // send the cloud token on this path, and tell the page it is in BYOK
+    // mode so it can hide its login affordance.
+    const auto chat_decision = OpenRouter::DecideAIProvider(
+        "chat",
+        cfg != nullptr ? cfg->get("ai_chat_provider") : std::string(),
+        cfg != nullptr ? cfg->get("ai_provider") : std::string());
+    if (chat_decision.provider == OpenRouter::AIProviderKind::OpenRouter) {
+        m_gateway_user_id.clear();
+        m_gateway_user_token.clear();
+        if (!m_js_ready)
+            return;
+        SendCommandToJS("gateway_user", {
+                                              {"user_id", ""},
+                                              {"user_token", ""},
+                                              {"region", region},
+                                              {"crealitycloud_url", crealitycloud_url},
+                                              {"ai_provider", "openrouter"},
+                                              {"byok", true},
+                                          });
+        return;
+    }
 
     if (!m_js_ready)
         return;

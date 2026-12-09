@@ -137,6 +137,8 @@ private:
     void HandleCxAgentChatRequest(const nlohmann::json& data);
     void RunOpenRouterChatRequest(const std::string& request_id, const std::string& session_id, const std::string& message, const nlohmann::json& context);
     void CancelOpenRouterChat(const std::string& session_id);
+    void SteerOpenRouterChat(const std::string& request_id, const std::string& session_id,
+                             const std::string& message, const nlohmann::json& context);
     void ClearOpenRouterSession(const std::string& session_id);
     void OnPrintMonitorTimer(wxTimerEvent& evt);
     void UpdatePrintMonitorTimer();

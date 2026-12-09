@@ -269,6 +269,7 @@ AgentResult ChatAgent::RunTurn(
         request.temperature = temperature_override >= 0.0 ? temperature_override : config.default_temperature;
         request.stream = stream;
         request.on_content_delta = on_content_delta;
+        request.on_reasoning_delta = on_reasoning_delta;
         request.cancel_flag = cancel_flag;
         if (!fallback_models.empty()) {
             request.model_fallbacks = ChatJson::array();
@@ -308,6 +309,7 @@ AgentResult ChatAgent::RunTurn(
             return agent_result;
         }
         agent_result.usage = AddUsageTotals(agent_result.usage, response.usage);
+        agent_result.reasoning += response.reasoning;
 
         // A provider refusal is not a successful answer. A truncated response is
         // never safe to return or to use as a complete tool call.
