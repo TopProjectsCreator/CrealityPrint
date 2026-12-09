@@ -244,6 +244,30 @@ void SlicerBridge::RegisterAllActions()
         [this](const json& p) { return DoImportGeneratedModel(p); });
 
     RegisterAction(
+        { ActionID::GENERATE_3D_MODEL,
+          "Generate 3D Model",
+          "Generate 3D Model",
+          "Generate a printable 3D model with Pollinations from a text prompt and/or a reference image URL, validate the GLB, and import it into the current project. Optionally enhance the prompt with OpenRouter first (enhance=true).",
+          true,
+          { {"prompt", "string", "Text description of the model. Required unless image_url is given.", false, ""},
+            {"image_url", "string", "Optional HTTPS reference image URL for image-to-3D.", false, ""},
+            {"model", "string", "Pollinations 3D model override.", false, ""},
+            {"resolution", "string", "low, medium or high where supported.", false, ""},
+            {"seed", "number", "Generation seed; omit for provider default.", false, ""},
+            {"safe", "bool", "Request provider safe-content filtering.", false, "false"},
+            {"enhance", "bool", "Enhance the prompt with OpenRouter before generation.", false, "false"} } },
+        [this](const json& p) { return DoGenerate3DModel(p); });
+
+    RegisterAction(
+        { ActionID::ENHANCE_PROMPT,
+          "Enhance Prompt",
+          "Enhance Prompt",
+          "Improve a concise printable-model generation prompt with the configured OpenRouter creation model. Additive only: returns the original prompt unchanged when no OpenRouter creation model is configured.",
+          false,
+          { {"prompt", "string", "Prompt to enhance.", true, ""} } },
+        [this](const json& p) { return DoEnhancePrompt(p); });
+
+    RegisterAction(
         { ActionID::OPEN_MODEL_LIBRARY,
           "Open Model Library",
           "Open Model Library",

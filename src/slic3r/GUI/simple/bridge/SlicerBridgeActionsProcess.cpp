@@ -14,12 +14,20 @@
 #include "libslic3r/ModelInstance.hpp"
 #include "libslic3r/Orient.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Utils.hpp"
+#include "slic3r/Utils/OpenRouterClient.hpp"
+#include "slic3r/Utils/PollinationsClient.hpp"
+
+#include <wx/thread.h>
 
 #include <algorithm>
+#include <boost/filesystem.hpp>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <future>
 #include <string>
 #include <initializer_list>
 
@@ -697,13 +705,211 @@ json SlicerBridge::DoSendToPrinter(const json& params)
     json delegate_params = params.is_object() ? params : json::object();
     if (!delegate_params.contains("entry_mode"))
         delegate_params["entry_mode"] = "send_workflow";
+    // Confirmation-only / dispatch / force fields are never forwarded from model output.
+    delegate_params.erase("skip_local_confirmation");
+    delegate_params.erase("dispatch_mode");
+    delegate_params.erase("print_halt");
+    delegate_params.erase("force");
+    delegate_params.erase("bypass_confirmation");
+    delegate_params.erase("safety_confirmed"); // printing confirmation is native, not tool/model data
     if (!delegate_params.contains("direct_start_print"))
-        delegate_params["direct_start_print"] = true;
+        delegate_params["direct_start_print"] = false; // opening a card must not imply starting printing
+    else if (!delegate_params.at("direct_start_print").is_boolean())
+        delegate_params["direct_start_print"] = false; // fail closed on malformed input
+    // Actual print-start routes separately require fresh native confirmation.
 
     json result = m_send_to_printer_delegate(delegate_params);
     if (!result.contains("source_action"))
         result["source_action"] = ActionID::SEND_TO_PRINTER;
     return result;
+}
+
+json SlicerBridge::DoEnhancePrompt(const json& params)
+{
+    const std::string prompt = params.value("prompt", std::string());
+    if (prompt.empty())
+        return {{"success", false}, {"message", "A prompt is required to enhance."}};
+
+    // Additive only: any failure returns the original prompt unchanged so
+    // generation is never blocked by the optional enhancement step.
+    const auto resolved = OpenRouter::ResolveFeatureConfig(wxGetApp().app_config, "creation");
+    if (resolved.decision.provider != OpenRouter::AIProviderKind::OpenRouter || resolved.config.api_key.empty() || resolved.config.model.empty()) {
+        return {{"success", true},
+                {"applied", false},
+                {"enhanced_prompt", prompt},
+                {"message", resolved.decision.reason.empty()
+                                ? "No OpenRouter creation model is configured; original prompt used."
+                                : resolved.decision.reason}};
+    }
+
+    OpenRouter::Config config = resolved.config;
+    config.timeout_seconds = 60;
+    const json schema = {
+        {"type", "object"}, {"additionalProperties", false}, {"required", json::array({"prompt"})},
+        {"properties", {{"prompt", {{"type", "string"}}}}}};
+    OpenRouter::ChatCompletionRequest request;
+    request.messages = {
+        {{"role", "system"}, {"content", "Improve a concise prompt for printable single-object 3D model generation. Preserve user intent and printability. Return schema-valid JSON only."}},
+        {{"role", "user"}, {"content", prompt}}};
+    request.response_format = {{"type", "json_schema"}, {"json_schema", {{"name", "enhanced_3d_prompt"}, {"strict", true}, {"schema", schema}}}};
+    request.max_tokens = 512;
+    request.temperature = 0.2;
+
+    try {
+        auto response = OpenRouter::ChatCompletion(config, request);
+        if (response.success && !response.content.empty() && response.refusal.empty()) {
+            json parsed = json::parse(response.content);
+            if (parsed.is_object() && parsed.contains("prompt") && parsed.at("prompt").is_string() &&
+                !parsed.at("prompt").get<std::string>().empty()) {
+                return {{"success", true}, {"applied", true}, {"enhanced_prompt", parsed.at("prompt").get<std::string>()}};
+            }
+        }
+    } catch (...) {
+        // Fall through to the original prompt.
+    }
+    return {{"success", true}, {"applied", false}, {"enhanced_prompt", prompt}, {"message", "Prompt enhancement was unavailable; original prompt used."}};
+}
+
+json SlicerBridge::DoGenerate3DModel(const json& params)
+{
+    std::string prompt = params.value("prompt", std::string());
+    const std::string image_url = params.value("image_url", params.value("image", std::string()));
+    const bool enhance = params.value("enhance", false);
+    std::string enhanced_prompt;
+    bool enhancement_applied = false;
+    if (enhance && !prompt.empty()) {
+        const json enhanced = DoEnhancePrompt(json{{"prompt", prompt}});
+        if (enhanced.value("success", false) && enhanced.contains("enhanced_prompt") && enhanced.at("enhanced_prompt").is_string()) {
+            enhanced_prompt = enhanced.at("enhanced_prompt").get<std::string>();
+            enhancement_applied = enhanced.value("applied", false);
+            if (enhancement_applied && !enhanced_prompt.empty())
+                prompt = enhanced_prompt;
+        }
+    }
+    if (prompt.empty() && image_url.empty())
+        return {{"success", false}, {"code", "GENERATE_3D_NO_INPUT"}, {"message", "Provide a prompt or a reference image_url."}};
+
+    const bool image_mode = !image_url.empty();
+    const std::vector<std::string> images = image_mode ? std::vector<std::string>{image_url} : std::vector<std::string>{};
+    Pollinations::Config3D config = Pollinations::ResolvePollinationsConfig(wxGetApp().app_config, image_mode, prompt, images);
+    if (params.is_object() && params.contains("model") && params.at("model").is_string() && !params.at("model").get<std::string>().empty())
+        config.model = params.at("model").get<std::string>();
+    if (params.is_object() && params.contains("resolution") && params.at("resolution").is_string())
+        config.resolution = params.at("resolution").get<std::string>();
+    if (params.is_object() && params.contains("seed") && params.at("seed").is_number())
+        config.seed = params.at("seed").get<long>();
+    if (params.is_object() && params.contains("safe") && params.at("safe").is_boolean())
+        config.safe = params.at("safe").get<bool>();
+
+    if (config.api_key.empty())
+        return {{"success", false}, {"code", "POLLINATIONS_KEY_MISSING"}, {"message", "Pollinations API key is not configured. Set it in Preferences or POLLINATIONS_API_KEY."}};
+
+    Pollinations::Result3D result = Pollinations::Generate3D(config);
+    if (result.async_pending && !result.output_url.empty())
+        result = Pollinations::Poll3D(config, result.output_url);
+    if (!result.success || result.body.empty()) {
+        const std::string message = Pollinations::ScrubSecret(result.error.empty() ? "Pollinations returned no generated model." : result.error, config.api_key);
+        return {{"success", false}, {"code", "POLLINATIONS_GENERATION_FAILED"}, {"http_status", result.http_status}, {"message", message}};
+    }
+    if (!Pollinations::IsGlb(result.body))
+        return {{"success", false}, {"code", "POLLINATIONS_INVALID_GLB"}, {"message", "Pollinations returned output that is not a valid GLB 2.0 model. Nothing was imported."}};
+
+    // Persist under a managed cache (bounded growth: prune to the newest 50).
+    boost::filesystem::path target_path;
+    try {
+        const boost::filesystem::path dir = boost::filesystem::path(data_dir()) / "cache" / "ai-generated-models";
+        boost::filesystem::create_directories(dir);
+        target_path = dir / boost::filesystem::unique_path("pollinations-%%%%%%%%.glb");
+        std::ofstream output(target_path.string(), std::ios::binary | std::ios::trunc);
+        if (!output)
+            return {{"success", false}, {"message", "Cannot create a temporary generated model file."}};
+        output.write(result.body.data(), static_cast<std::streamsize>(result.body.size()));
+        output.close();
+        if (!output)
+            return {{"success", false}, {"message", "Cannot write generated model output."}};
+        std::vector<boost::filesystem::path> files;
+        for (const auto& entry : boost::filesystem::directory_iterator(dir))
+            if (entry.is_regular_file())
+                files.push_back(entry.path());
+        std::sort(files.begin(), files.end(), [](const boost::filesystem::path& a, const boost::filesystem::path& b) {
+            boost::system::error_code ea, eb;
+            return boost::filesystem::last_write_time(a, ea) > boost::filesystem::last_write_time(b, eb);
+        });
+        for (size_t i = 50; i < files.size(); ++i) {
+            boost::system::error_code ec;
+            boost::filesystem::remove(files[i], ec);
+        }
+    } catch (const std::exception& exc) {
+        return {{"success", false}, {"message", OpenRouter::ScrubSecret(exc.what(), config.api_key)}};
+    }
+
+    const auto do_import = [&]() -> json {
+        Plater* plater = wxGetApp().plater();
+        if (plater == nullptr)
+            return {{"success", false}, {"message", "Plater is not available to import the generated model."}};
+        const size_t objects_before = wxGetApp().model().objects.size();
+        Plater::TakeSnapshot snapshot(plater, std::string("AI 3D Generation"));
+        wxArrayString paths;
+        paths.Add(wxString::FromUTF8(target_path.string().c_str()));
+        if (!plater->load_files(paths))
+            return {{"success", false}, {"message", "Generated GLB could not be imported."}};
+        plater->update();
+        json info = {{"success", true}, {"objects_before", objects_before}, {"objects_after", wxGetApp().model().objects.size()}};
+        if (wxGetApp().model().objects.size() > objects_before) {
+            try {
+                ModelObject* imported = wxGetApp().model().objects[objects_before];
+                if (imported != nullptr && !imported->instances.empty()) {
+                    const Vec3d size = imported->instance_bounding_box(0).size();
+                    info["dimensions_mm"] = json::array({size.x(), size.y(), size.z()});
+                }
+                if (imported != nullptr)
+                    info["imported_object_name"] = imported->name;
+            } catch (...) {
+            }
+        }
+        return info;
+    };
+
+    json import_info;
+    if (wxIsMainThread()) {
+        import_info = do_import();
+    } else {
+        // The OpenRouter agent runs tools off the GUI thread; only the actual
+        // import (short) hops to the GUI, the network work stays on the worker.
+        auto promise = std::make_shared<std::promise<json>>();
+        std::future<json> future = promise->get_future();
+        wxGetApp().CallAfter([promise, do_import]() mutable {
+            try {
+                promise->set_value(do_import());
+            } catch (...) {
+                try {
+                    promise->set_exception(std::current_exception());
+                } catch (...) {
+                }
+            }
+        });
+        try {
+            import_info = future.get();
+        } catch (...) {
+            import_info = {{"success", false}, {"message", "Generated model import failed."}};
+        }
+    }
+    if (!import_info.value("success", false)) {
+        boost::system::error_code ec;
+        boost::filesystem::remove(target_path, ec);
+        import_info["path"] = target_path.string();
+        return import_info;
+    }
+
+    json result_out = import_info;
+    result_out["path"] = target_path.string();
+    result_out["model"] = config.model;
+    result_out["prompt"] = prompt;
+    if (enhancement_applied)
+        result_out["enhanced_prompt"] = enhanced_prompt;
+    if (image_mode)
+        result_out["image_url"] = image_url;
+    return result_out;
 }
 
 json SlicerBridge::DoExportGcode(const json& /*params*/)

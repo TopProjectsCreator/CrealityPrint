@@ -9539,6 +9539,28 @@ bool GLCanvas3D::_init_main_toolbar()
             return false;
     }
 
+    {
+        // Separate entry point for text/image-to-3D generation: unlike AI
+        // recommendations it must be usable before any model is loaded.
+        item.name          = "ai_generate_3d";
+        item.icon_filename = m_is_dark ? "ai_cloud_service_dark.svg" : "ai_cloud_service.svg";
+        item.tooltip       = _utf8(L("Generate 3D model")) + "\n\n" + _utf8(L("Pollinations text/image to 3D"));
+        item.sprite_id++;
+        item.left.toggable        = false;
+        item.left.action_callback = [this]() {
+            if (m_canvas != nullptr) {
+                m_gizmos.reset_all_states();
+                wxPostEvent(m_canvas, SimpleEvent(EVT_GLVIEWTOOLBAR_AI_GENERATE_3D));
+            }
+        };
+        item.left.render_callback = GLToolbarItem::Default_Render_Callback;
+        item.visible              = true;
+        item.visibility_callback  = [this]() -> bool { return true; };
+        item.enabling_callback    = [this]() -> bool { return true; };
+        if (!m_main_toolbar.add_item(item))
+            return false;
+    }
+
     GLToolbarItem::Data virtual_item;
 
     {

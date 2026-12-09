@@ -495,6 +495,8 @@ public:
     void select_view_3D(const std::string& name, bool no_slice = true);
     void select_brim_ears();
     void select_ai_cloud_service();
+    void select_ai_recommendations();
+    void select_ai_generation();
 
     void reload_paint_after_background_process_apply();
     bool is_preview_shown() const;

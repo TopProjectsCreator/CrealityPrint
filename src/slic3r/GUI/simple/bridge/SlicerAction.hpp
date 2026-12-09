@@ -104,6 +104,8 @@ namespace ActionID {
     constexpr const char* OPEN_FILAMENT_MAPPING = "open_filament_mapping";
     constexpr const char* SEND_PRINT          = "send_print";
     constexpr const char* CAPTURE_DEVICE_CAMERA_FRAME = "capture_device_camera_frame";
+    constexpr const char* GENERATE_3D_MODEL = "generate_3d_model";
+    constexpr const char* ENHANCE_PROMPT = "enhance_prompt";
 }
 
 } // namespace Bridge

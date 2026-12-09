@@ -74,3 +74,12 @@ flatbuild
 # Local AI-agent project guide symlinks.
 /AGENTS.md
 /CLAUDE.md
+
+# Local OpenCode background-shell plugin.
+/.opencode/opencode-background-shell
+
+# Local OpenCode configuration.
+/opencode.jsonc
+
+
+main.md

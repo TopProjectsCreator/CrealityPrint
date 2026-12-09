@@ -143,6 +143,8 @@ private:
     nlohmann::json DoStartSlice(const nlohmann::json& params);
     nlohmann::json DoSendToPrinter(const nlohmann::json& params);
     nlohmann::json DoExportGcode(const nlohmann::json& params);
+    nlohmann::json DoGenerate3DModel(const nlohmann::json& params);
+    nlohmann::json DoEnhancePrompt(const nlohmann::json& params);
     nlohmann::json DoGetConfigOptions(const nlohmann::json& params);
     nlohmann::json DoAddFilament(const nlohmann::json& params);
     nlohmann::json DoDeleteFilament(const nlohmann::json& params);

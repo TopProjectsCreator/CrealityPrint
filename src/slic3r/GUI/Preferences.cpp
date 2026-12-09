@@ -1,4 +1,6 @@
 #include "Preferences.hpp"
+#include "slic3r/Utils/SecretStore.hpp"
+#include "slic3r/Utils/OpenRouterClient.hpp"
 #include "OptionsGroup.hpp"
 #include "GUI_App.hpp"
 #include "slic3r/GUI/WebViewDialog.hpp"
@@ -25,7 +27,11 @@
 #include "Widgets/TextDisplay.hpp"
 #include "WebModelLibraryView.hpp"
 #include <wx/listimpl.cpp>
+#include <wx/listbox.h>
+#include <wx/choice.h>
+#include <chrono>
 #include <map>
+#include <thread>
 #include <wx/string.h>
 #include "slic3r/GUI//Widgets/AMSControl.hpp"
 #include "AnalyticsDataUploadManager.hpp"
@@ -519,6 +525,282 @@ wxBoxSizer *PreferencesDialog::create_item_input(wxString title, wxString title2
     });
 
     return sizer_input;
+}
+
+wxBoxSizer *PreferencesDialog::create_item_ai_input(wxString title, wxWindow *parent, wxString tooltip, std::string param, bool secret)
+{
+    wxBoxSizer *sizer = new wxBoxSizer(wxHORIZONTAL);
+
+    auto title_control = new wxStaticText(parent, wxID_ANY, title);
+    title_control->SetForegroundColour(DESIGN_GRAY900_COLOR);
+    title_control->SetFont(::Label::Body_13);
+    title_control->SetToolTip(tooltip);
+    title_control->Wrap(-1);
+
+    const long style = wxTE_PROCESS_ENTER | (secret ? wxTE_PASSWORD : 0);
+    auto *input = new wxTextCtrl(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, DESIGN_INPUT_SIZE, style);
+    input->SetFont(::Label::Body_13);
+    input->SetToolTip(tooltip);
+
+    std::string initial_value = app_config->get(param);
+    if (secret) {
+        const std::string keychain_value = Slic3r::SecretStore::load(param);
+        if (!keychain_value.empty()) {
+            initial_value = keychain_value;
+            if (app_config->get(param) != "") {
+                app_config->set(param, ""); // keychain already verified; remove legacy plaintext
+                app_config->save();
+            }
+        } else if (!initial_value.empty() && Slic3r::SecretStore::save(param, initial_value)) {
+            // Migrate legacy plaintext only after keychain storage succeeds.
+            app_config->set(param, "");
+            app_config->save();
+        }
+    }
+    input->SetValue(wxString::FromUTF8(initial_value.c_str()));
+    // No wxTextValidator: model IDs, URLs, and API keys accept arbitrary printable
+    // input. Secret masking in wxWidgets is not encryption; secrets use OS keychain
+    // when available. Legacy plaintext is not newly written when keychain fails.
+
+    auto save_value = [this, parent, param, input, secret]() {
+        wxString value = input->GetValue();
+        value.Trim(true);
+        value.Trim(false);
+        const std::string utf8_value = std::string(value.ToUTF8().data());
+
+        if (!secret) {
+            app_config->set(param, utf8_value);
+            app_config->save();
+            return;
+        }
+
+        if (utf8_value.empty()) {
+            (void) Slic3r::SecretStore::remove(param);
+            app_config->set(param, "");
+            app_config->save();
+            return;
+        }
+
+        if (Slic3r::SecretStore::save(param, utf8_value)) {
+            app_config->set(param, ""); // never persist secrets in plaintext AppConfig
+            app_config->save();
+            return;
+        }
+
+        // Do not silently downgrade secret storage. Preserve any pre-existing
+        // value, show why saving failed, and let environment credentials remain usable.
+        wxMessageBox(_L("OS keychain is unavailable or rejected the secret. The key was not written to plaintext settings."),
+                     _L("Secure credential storage"), wxOK | wxICON_ERROR, parent);
+        app_config->save();
+    };
+
+    input->Bind(wxEVT_TEXT_ENTER, [save_value](wxCommandEvent& e) { save_value(); e.Skip(); });
+    input->Bind(wxEVT_KILL_FOCUS, [save_value](wxFocusEvent& e) { save_value(); e.Skip(); });
+
+    sizer->Add(0, 0, 0, wxEXPAND | wxLEFT, 23);
+    sizer->Add(title_control, 0, wxALIGN_CENTER_VERTICAL | wxALL, 3);
+    sizer->Add(input, 1, wxALIGN_CENTER_VERTICAL, 0);
+    return sizer;
+}
+
+wxBoxSizer *PreferencesDialog::create_item_ai_choice(
+    wxString title,
+    wxWindow *parent,
+    wxString tooltip,
+    std::string param,
+    std::vector<wxString> options,
+    const wxString& inherit_label)
+{
+    wxBoxSizer *sizer = new wxBoxSizer(wxHORIZONTAL);
+
+    auto title_control = new wxStaticText(parent, wxID_ANY, title);
+    title_control->SetForegroundColour(DESIGN_GRAY900_COLOR);
+    title_control->SetFont(::Label::Body_13);
+    title_control->SetToolTip(tooltip);
+    title_control->Wrap(-1);
+
+    auto *choice = new wxChoice(parent, wxID_ANY, wxDefaultPosition, DESIGN_INPUT_SIZE);
+    choice->SetFont(::Label::Body_13);
+    choice->SetToolTip(tooltip);
+
+    std::vector<wxString> values;
+    if (!inherit_label.empty()) {
+        choice->Append(inherit_label);
+        values.push_back(wxEmptyString);
+    }
+    for (const wxString& option : options) {
+        choice->Append(option);
+        values.push_back(option);
+    }
+
+    const wxString current = wxString::FromUTF8(app_config->get(param).c_str());
+    int selection = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (values[i] == current) {
+            selection = static_cast<int>(i);
+            break;
+        }
+    }
+    choice->SetSelection(selection);
+
+    choice->Bind(wxEVT_CHOICE, [this, param, values, choice](wxCommandEvent& e) {
+        const int selected = choice->GetSelection();
+        if (selected >= 0 && selected < static_cast<int>(values.size())) {
+            app_config->set(param, std::string(values[selected].ToUTF8().data()));
+            app_config->save();
+        }
+        e.Skip();
+    });
+
+    sizer->Add(0, 0, 0, wxEXPAND | wxLEFT, 23);
+    sizer->Add(title_control, 0, wxALIGN_CENTER_VERTICAL | wxALL, 3);
+    sizer->Add(choice, 1, wxALIGN_CENTER_VERTICAL, 0);
+    return sizer;
+}
+
+wxBoxSizer *PreferencesDialog::create_item_ai_models_button(wxWindow *parent)
+{
+    return create_item_button(_L("OpenRouter models"), _L("Fetch / Test"), parent,
+                              _L("Test the OpenRouter connection and pick a model by capability."),
+                              _L("Fetch the model list from OpenRouter and assign a model to a feature."),
+                              [this, parent]() { show_openrouter_models_dialog(parent); });
+}
+
+void PreferencesDialog::show_openrouter_models_dialog(wxWindow *parent)
+{
+    // Feature fields a picked model can be assigned to.
+    const std::vector<std::pair<wxString, std::string>> targets = {
+        {_L("Default (all features)"), "openrouter_model"},
+        {_L("AI chat"), "openrouter_ai_chat_model"},
+        {_L("AI chat vision"), "openrouter_chat_vision_model"},
+        {_L("AI chat tools"), "openrouter_chat_tool_model"},
+        {_L("AI chat JSON"), "openrouter_chat_json_model"},
+        {_L("Parameter diff"), "openrouter_parameter_diff_model"},
+        {_L("AI cloud recommendations"), "openrouter_ai_cloud_model"},
+        {_L("Z-seam"), "openrouter_zseam_model"},
+        {_L("Print monitor"), "openrouter_print_monitor_model"},
+        {_L("Creation prompt"), "openrouter_ai_creation_prompt_model"},
+        {_L("Model generation"), "openrouter_model_generation_model"},
+    };
+
+    wxDialog dialog(parent, wxID_ANY, _L("OpenRouter Models"), wxDefaultPosition, wxSize(FromDIP(740), FromDIP(540)),
+                    wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+    auto* sizer = new wxBoxSizer(wxVERTICAL);
+    auto* status = new wxStaticText(&dialog, wxID_ANY, _L("Fetching model list..."));
+    status->Wrap(FromDIP(700));
+    sizer->Add(status, 0, wxALL | wxEXPAND, 6);
+
+    auto* filters = new wxBoxSizer(wxHORIZONTAL);
+    auto* chk_tools = new wxCheckBox(&dialog, wxID_ANY, _L("Tools"));
+    auto* chk_vision = new wxCheckBox(&dialog, wxID_ANY, _L("Vision"));
+    auto* chk_json = new wxCheckBox(&dialog, wxID_ANY, _L("JSON"));
+    filters->Add(chk_tools, 0, wxALL, 4);
+    filters->Add(chk_vision, 0, wxALL, 4);
+    filters->Add(chk_json, 0, wxALL, 4);
+    sizer->Add(filters, 0, wxEXPAND);
+
+    auto* list = new wxListBox(&dialog, wxID_ANY);
+    sizer->Add(list, 1, wxEXPAND | wxALL, 6);
+
+    auto* target_row = new wxBoxSizer(wxHORIZONTAL);
+    target_row->Add(new wxStaticText(&dialog, wxID_ANY, _L("Assign selected model to:")), 0, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+    auto* target_choice = new wxChoice(&dialog, wxID_ANY);
+    for (const auto& target : targets)
+        target_choice->Append(target.first);
+    target_choice->SetSelection(0);
+    target_row->Add(target_choice, 1, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+    sizer->Add(target_row, 0, wxEXPAND);
+
+    auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+    auto* apply_btn = new wxButton(&dialog, wxID_ANY, _L("Apply"));
+    auto* close_btn = new wxButton(&dialog, wxID_ANY, _L("Close"));
+    buttons->Add(apply_btn, 0, wxALL, 4);
+    buttons->AddStretchSpacer();
+    buttons->Add(close_btn, 0, wxALL, 4);
+    sizer->Add(buttons, 0, wxEXPAND);
+    dialog.SetSizer(sizer);
+    dialog.Centre();
+
+    auto models = std::make_shared<std::vector<Slic3r::OpenRouter::ModelInfo>>();
+    auto visible = std::make_shared<std::vector<int>>();
+    const std::function<void()> refresh = [list, models, visible, chk_tools, chk_vision, chk_json]() {
+        list->Clear();
+        visible->clear();
+        for (size_t i = 0; i < models->size(); ++i) {
+            const auto& model = (*models)[i];
+            if (chk_tools->GetValue() && !model.supports_tools)
+                continue;
+            if (chk_vision->GetValue() && !model.supports_vision)
+                continue;
+            if (chk_json->GetValue() && !model.supports_json)
+                continue;
+            wxString line = wxString::FromUTF8(model.id.c_str());
+            if (model.supports_tools) line += "  [tools]";
+            if (model.supports_vision) line += "  [vision]";
+            if (model.supports_json) line += "  [json]";
+            if (model.context_length > 0) line += wxString::Format("  ctx=%ld", model.context_length);
+            list->Append(line);
+            visible->push_back(static_cast<int>(i));
+        }
+    };
+    chk_tools->Bind(wxEVT_CHECKBOX, [refresh](wxCommandEvent&) { refresh(); });
+    chk_vision->Bind(wxEVT_CHECKBOX, [refresh](wxCommandEvent&) { refresh(); });
+    chk_json->Bind(wxEVT_CHECKBOX, [refresh](wxCommandEvent&) { refresh(); });
+
+    auto fetching = std::make_shared<std::atomic<bool>>(true);
+    close_btn->Enable(false); // re-enabled by the fetch callback; prevents dangling captures
+    dialog.Bind(wxEVT_CLOSE_WINDOW, [fetching](wxCloseEvent& event) {
+        if (fetching->load())
+            event.Veto();
+        else
+            event.Skip();
+    });
+    close_btn->SetDefault();
+    close_btn->Bind(wxEVT_BUTTON, [&dialog](wxCommandEvent&) { dialog.EndModal(wxID_OK); });
+    apply_btn->Bind(wxEVT_BUTTON, [this, &dialog, status, list, models, visible, target_choice, &targets](wxCommandEvent&) {
+        const int selected = list->GetSelection();
+        const int target = target_choice->GetSelection();
+        if (selected == wxNOT_FOUND || target < 0 || static_cast<size_t>(target) >= targets.size()) {
+            wxMessageBox(_L("Select a model and a target feature first."), _L("OpenRouter Models"), wxOK | wxICON_WARNING, &dialog);
+            return;
+        }
+        const std::string model_id = (*models)[static_cast<size_t>((*visible)[static_cast<size_t>(selected)])].id;
+        app_config->set(targets[static_cast<size_t>(target)].second, model_id);
+        app_config->save();
+        status->SetLabel(wxString::Format(_L("Saved model '%s'. Reopen this Preferences page to see the updated field."),
+                                          wxString::FromUTF8(model_id.c_str())));
+    });
+
+    // Fetch on a worker thread (this doubles as the connection test). The
+    // dialog cannot be closed until the fetch callback has run, so the
+    // by-reference captures below stay valid.
+    auto config = Slic3r::OpenRouter::ResolveFeatureConfig(app_config, "chat").config;
+    config.timeout_seconds = 30;
+    std::thread([this, status, close_btn, models, visible, refresh, fetching, config]() {
+        const auto started = std::chrono::steady_clock::now();
+        std::string error;
+        int http_status = 0;
+        std::vector<Slic3r::OpenRouter::ModelInfo> fetched = Slic3r::OpenRouter::ListModelsEx(config, error, http_status);
+        const long latency_ms = static_cast<long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+        wxGetApp().CallAfter([status, close_btn, fetched, error, http_status, latency_ms, models, visible, refresh, fetching]() mutable {
+            fetching->store(false);
+            close_btn->Enable(true);
+            if (!error.empty() || fetched.empty()) {
+                status->SetForegroundColour(wxColour("#C00000"));
+                status->SetLabel(wxString::Format(_L("Connection failed (HTTP %d): %s"), http_status,
+                                                  wxString::FromUTF8(error.empty() ? "OpenRouter returned no models" : error.c_str())));
+                return;
+            }
+            *models = std::move(fetched);
+            status->SetForegroundColour(wxColour("#30373D"));
+            status->SetLabel(wxString::Format(_L("Connected: %llu models in %ld ms. API key is valid."),
+                                              static_cast<unsigned long long>(models->size()), latency_ms));
+            refresh();
+        });
+    }).detach();
+
+    dialog.ShowModal();
 }
 
 wxBoxSizer *PreferencesDialog::create_item_backup_input(wxString title, wxWindow *parent, wxString tooltip, std::string param)
@@ -1526,6 +1808,95 @@ wxWindow* PreferencesDialog::create_general_page()
         "enable_advanced_gcode_viewer");
 
 
+    // Optional API-key AI providers. Creality cloud remains the default and
+    // remains available when logged in; selecting OpenRouter never removes it.
+    auto item_ai_cloud_provider = create_item_ai_choice(
+        _L("AI cloud provider"), page,
+        _L("Choose Creality cloud, OpenRouter, Pollinations 3D generation, disabled, or inherit the default."), "ai_cloud_provider",
+        {wxString("creality"), wxString("openrouter"), wxString("pollinations"), wxString("disabled"), wxString("api_key"), wxString("byok")},
+        _L("Inherit default AI provider"));
+    auto item_ai_provider = create_item_ai_choice(
+        _L("Default AI provider"), page,
+        _L("Default provider for AI features; individual features can override it."), "ai_provider",
+        {wxString("creality"), wxString("openrouter"), wxString("pollinations"), wxString("disabled"), wxString("api_key"), wxString("byok")},
+        wxEmptyString);
+    auto item_ai_chat_provider = create_item_ai_choice(
+        _L("AI chat provider"), page,
+        _L("Provider override for AI chat; leave inherited to use the default AI provider."), "ai_chat_provider",
+        {wxString("creality"), wxString("openrouter"), wxString("disabled")}, _L("Inherit default AI provider"));
+
+    auto item_openrouter_key = create_item_ai_input(
+        _L("OpenRouter API key"), page, _L("Stored in OS keychain when available; legacy plaintext can be migrated. Never sent to Creality cloud. Leave blank to use OPENROUTER_API_KEY."),
+        "openrouter_api_key", true);
+    auto item_openrouter_base_url = create_item_ai_input(
+        _L("OpenRouter base URL"), page, _L("Default https://openrouter.ai/api/v1; leave blank unless using a trusted compatible endpoint."),
+        "openrouter_base_url");
+    auto item_openrouter_model = create_item_ai_input(
+        _L("OpenRouter model (all features)"), page, _L("Model ID; feature-specific fields below override this value."), "openrouter_model");
+    auto item_openrouter_chat_model = create_item_ai_input(
+        _L("OpenRouter chat model"), page, _L("AI Chat Assistant model."), "openrouter_ai_chat_model");
+    auto item_openrouter_chat_vision_model = create_item_ai_input(
+        _L("OpenRouter chat vision model"), page, _L("Vision-capable model for images and rendered views."), "openrouter_chat_vision_model");
+    auto item_openrouter_chat_tool_model = create_item_ai_input(
+        _L("OpenRouter chat tool model"), page, _L("Tool/function-calling capable model."), "openrouter_chat_tool_model");
+    auto item_openrouter_chat_json_model = create_item_ai_input(
+        _L("OpenRouter chat JSON model"), page, _L("Structured-output capable model."), "openrouter_chat_json_model");
+    auto item_openrouter_parameter_diff_model = create_item_ai_input(
+        _L("OpenRouter parameter-diff model"), page, _L("Difference explanations / support recommendations model."), "openrouter_parameter_diff_model");
+    auto item_openrouter_ai_cloud_model = create_item_ai_input(
+        _L("OpenRouter AI cloud model"), page, _L("Per-part recommendation model."), "openrouter_ai_cloud_model");
+    auto item_openrouter_zseam_model = create_item_ai_input(
+        _L("OpenRouter Z-seam model"), page, _L("Z-seam recommendation model when supported."), "openrouter_zseam_model");
+    auto item_openrouter_print_monitor_model = create_item_ai_input(
+        _L("OpenRouter print monitor model"), page, _L("Vision-capable print-failure monitoring model."), "openrouter_print_monitor_model");
+    auto item_openrouter_ai_creation_prompt_model = create_item_ai_input(
+        _L("OpenRouter AI Creation prompt model"), page, _L("Prompt enhancement model."), "openrouter_ai_creation_prompt_model");
+    auto item_openrouter_model_generation_model = create_item_ai_input(
+        _L("OpenRouter model-generation model"), page, _L("AI-generated model request model when supported."), "openrouter_model_generation_model");
+
+    auto item_pollinations_key = create_item_ai_input(
+        _L("Pollinations API key"), page, _L("Optional separate key for 3D generation; leave blank to use POLLINATIONS_API_KEY."),
+        "pollinations_api_key", true);
+    auto item_pollinations_base_url = create_item_ai_input(
+        _L("Pollinations base URL"), page, _L("Default https://gen.pollinations.ai."), "pollinations_base_url");
+    auto item_pollinations_3d_model = create_item_ai_input(
+        _L("Pollinations 3D model (all features)"), page, _L("3D generation model."), "pollinations_3d_model");
+    auto item_pollinations_text_to_3d_model = create_item_ai_input(
+        _L("Pollinations text-to-3D model"), page, _L("Text-to-3D model override."), "pollinations_text_to_3d_model");
+    auto item_pollinations_image_to_3d_model = create_item_ai_input(
+        _L("Pollinations image-to-3D model"), page, _L("Image-to-3D model override."), "pollinations_image_to_3d_model");
+    auto item_pollinations_resolution = create_item_ai_choice(
+        _L("Pollinations 3D resolution"), page, _L("Resolution where supported."), "pollinations_resolution",
+        {wxString("low"), wxString("medium"), wxString("high")}, _L("Provider default"));
+    auto item_pollinations_safe = create_item_checkbox(
+        _L("Pollinations safe content"), page, _L("Request provider-side safe content filtering."), 50, "pollinations_safe");
+    auto item_pollinations_seed = create_item_ai_input(
+        _L("Pollinations seed"), page, _L("Generation seed; leave blank for provider default (-1 = random)."), "pollinations_seed");
+
+    auto item_ai_print_monitor_provider = create_item_ai_choice(
+        _L("AI print monitor provider"), page,
+        _L("Print monitoring requires OpenRouter; leave inherited only when the default provider is OpenRouter."), "ai_print_monitor_provider",
+        {wxString("openrouter"), wxString("disabled")}, _L("Inherit default AI provider"));
+    auto item_ai_creation_provider = create_item_ai_choice(
+        _L("AI creation provider"), page,
+        _L("Provider for prompt enhancement / 3D generation features."), "ai_creation_provider",
+        {wxString("openrouter"), wxString("pollinations"), wxString("disabled")}, _L("Inherit default AI provider"));
+    auto item_openrouter_fallback_models = create_item_ai_input(
+        _L("OpenRouter fallback models"), page, _L("Comma-separated model IDs tried when the primary model is unavailable."), "openrouter_fallback_models");
+    auto item_openrouter_max_tokens = create_item_ai_input(
+        _L("OpenRouter max tokens"), page, _L("Generation cap for chat/agent requests; leave blank for per-feature defaults."), "openrouter_max_tokens");
+    auto item_openrouter_temperature = create_item_ai_input(
+        _L("OpenRouter temperature"), page, _L("Sampling temperature for chat/agent requests; leave blank for provider default."), "openrouter_temperature");
+    auto item_ai_print_monitor_enabled = create_item_checkbox(
+        _L("Enable native print monitor"), page, _L("Periodically capture a camera frame and analyze it with OpenRouter. Notify-only: never controls the printer."), 50, "ai_print_monitor_enabled");
+    auto item_ai_print_monitor_interval = create_item_ai_input(
+        _L("Print monitor interval (seconds)"), page, _L("How often to capture and analyze a camera frame when the native print monitor is enabled."), "ai_print_monitor_interval_seconds");
+    auto item_ai_print_monitor_confidence = create_item_ai_input(
+        _L("Print monitor notify threshold"), page, _L("Minimum confidence (0.0-1.0) for a high/critical notification popup."), "ai_print_monitor_min_confidence");
+    auto item_ai_creation_enhance = create_item_checkbox(
+        _L("Enhance generation prompts with OpenRouter"), page, _L("Enhance Pollinations generation prompts using the creation model when OpenRouter is configured."), 50, "ai_creation_enhance_prompt");
+    auto item_ai_models_button = create_item_ai_models_button(page);
+
     //item_user_exp->
     auto item_save_presets = create_item_button(_L("Clear my choice on the unsaved presets."), _L("Clear"), page, L"", _L("Clear my choice on the unsaved presets."), []() {
         wxGetApp().app_config->set("save_preset_choise", "");
@@ -1598,6 +1969,49 @@ wxWindow* PreferencesDialog::create_general_page()
 
     sizer_page->Add(item_step_import_setting, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));
+
+    sizer_page->AddSpacer(FromDIP(12));
+    sizer_page->Add(create_item_title(_L("AI / Models"), page, _L("Optional API-key AI providers; Creality cloud remains available.")), 0, wxTOP | wxEXPAND, FromDIP(3));
+    const std::vector<wxBoxSizer*> ai_items = {
+        item_ai_provider,
+        item_ai_cloud_provider,
+        item_ai_chat_provider,
+        item_openrouter_key,
+        item_openrouter_base_url,
+        item_openrouter_model,
+        item_openrouter_chat_model,
+        item_openrouter_chat_vision_model,
+        item_openrouter_chat_tool_model,
+        item_openrouter_chat_json_model,
+        item_openrouter_parameter_diff_model,
+        item_openrouter_ai_cloud_model,
+        item_openrouter_zseam_model,
+        item_openrouter_print_monitor_model,
+        item_openrouter_ai_creation_prompt_model,
+        item_openrouter_model_generation_model,
+        item_pollinations_key,
+        item_pollinations_base_url,
+        item_pollinations_3d_model,
+        item_pollinations_text_to_3d_model,
+        item_pollinations_image_to_3d_model,
+        item_pollinations_resolution,
+        item_pollinations_safe,
+        item_pollinations_seed,
+        item_ai_print_monitor_provider,
+        item_ai_creation_provider,
+        item_openrouter_fallback_models,
+        item_openrouter_max_tokens,
+        item_openrouter_temperature,
+        item_ai_print_monitor_enabled,
+        item_ai_print_monitor_interval,
+        item_ai_print_monitor_confidence,
+        item_ai_creation_enhance,
+        item_ai_models_button,
+    };
+    for (wxBoxSizer* item : ai_items) {
+        sizer_page->Add(item, 0, wxTOP | wxEXPAND, FromDIP(3));
+        sizer_page->AddSpacer(FromDIP(2));
+    }
 
     sizer_page->Add(item_save_presets, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));

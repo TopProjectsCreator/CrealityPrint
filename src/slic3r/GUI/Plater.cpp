@@ -13,10 +13,21 @@
 #include "slic3r/GUI/CalibrationPanel.hpp"
 #include "slic3r/GUI/HMS.hpp"
 #include "slic3r/GUI/simple/MCPChatPanel.hpp"
+#include "slic3r/Utils/OpenRouterClient.hpp"
+#include "slic3r/Utils/PollinationsClient.hpp"
+#include "slic3r/Utils/SecretStore.hpp"
 #include "libslic3r/TriangleSelector.hpp"
+
+#include <wx/textdlg.h>
+#include <wx/gauge.h>
+#include <wx/spinctrl.h>
+#include <wx/thread.h>
+#include <thread>
+#include "cereal/external/base64.hpp"
 
 #include <cstddef>
 #include <algorithm>
+#include <cctype>
 #include <numeric>
 #include <vector>
 #include <string>
@@ -1501,6 +1512,454 @@ static void remap_model_filament_assignments(const std::vector<unsigned int> &re
         }
     }
 }
+
+namespace {
+
+std::string ai_app_value(const char* key)
+{
+    if (wxGetApp().app_config == nullptr)
+        return {};
+    if (std::string(key) == "openrouter_api_key" || std::string(key) == "pollinations_api_key") {
+        const std::string keychain_value = Slic3r::SecretStore::load(key);
+        if (!keychain_value.empty())
+            return keychain_value;
+    }
+    return wxGetApp().app_config->get(key);
+}
+
+std::string ai_trim(std::string value)
+{
+    boost::trim(value);
+    return value;
+}
+
+std::string ai_lower(std::string value)
+{
+    boost::to_lower(value);
+    return value;
+}
+
+std::string first_nonempty(std::initializer_list<std::string> values)
+{
+    for (const std::string& value : values) {
+        if (!ai_trim(value).empty())
+            return ai_trim(value);
+    }
+    return {};
+}
+
+bool enhance_prompt_with_openrouter(std::string& prompt, std::string& error,
+                                    const Slic3r::OpenRouter::Config& config_in, bool enabled)
+{
+    if (!enabled)
+        return true; // Enhancement is opt-in per generation.
+    const std::string original_prompt = prompt;
+    const std::string api_key = config_in.api_key;
+    if (api_key.empty())
+        return true; // Optional enhancement; Pollinations still receives original prompt.
+    const std::string model = config_in.model;
+    if (model.empty())
+        return true;
+
+    Slic3r::OpenRouter::Config config = config_in;
+    config.api_key = api_key;
+    config.model = model;
+    if (config.base_url.empty())
+        config.base_url = "https://openrouter.ai/api/v1";
+    config.title = "Creality Print";
+    config.timeout_seconds = 60;
+
+    const json schema = {
+        {"type", "object"}, {"additionalProperties", false}, {"required", json::array({"prompt"})},
+        {"properties", {{"prompt", {{"type", "string"}}}}},
+    };
+    Slic3r::OpenRouter::ChatCompletionRequest request;
+    request.messages = {
+        {{"role", "system"}, {"content", "Improve a concise prompt for printable single-object 3D model generation. Preserve user intent and printability. Return schema-valid JSON only."}},
+        {{"role", "user"}, {"content", original_prompt}},
+    };
+    request.response_format = {{"type", "json_schema"}, {"json_schema", {{"name", "enhanced_3d_prompt"}, {"strict", true}, {"schema", schema}}}};
+    request.max_tokens = 512;
+    request.temperature = 0.2;
+
+    try {
+        auto response = Slic3r::OpenRouter::ChatCompletion(config, request);
+        if (!response.success || response.content.empty() || !response.refusal.empty()) {
+            error = response.error.empty() ? response.refusal : response.error;
+            return true; // Enhancement is additive; never block baseline generation.
+        }
+        json parsed = json::parse(response.content);
+        if (parsed.is_object() && parsed.contains("prompt") && parsed.at("prompt").is_string() && !parsed.at("prompt").get<std::string>().empty())
+            prompt = parsed.at("prompt").get<std::string>();
+    } catch (...) {
+        // Keep original prompt; optional enhancement cannot discard user input.
+    }
+    return true;
+}
+
+bool enhance_prompt_with_openrouter(std::string& prompt, std::string& error)
+{
+    // Provider-gated wrapper: enhancement only runs when the creation
+    // feature resolves to OpenRouter (never merely because a key exists).
+    const auto resolved = Slic3r::OpenRouter::ResolveFeatureConfig(wxGetApp().app_config, "creation");
+    if (resolved.decision.provider != Slic3r::OpenRouter::AIProviderKind::OpenRouter)
+        return true;
+    return enhance_prompt_with_openrouter(prompt, error, resolved.config, true);
+}
+
+void prune_ai_generated_models(const fs::path& dir, size_t keep = 50)
+{
+    try {
+        std::vector<fs::path> files;
+        for (const auto& entry : fs::directory_iterator(dir))
+            if (entry.is_regular_file())
+                files.push_back(entry.path());
+        std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) {
+            boost::system::error_code ea, eb;
+            return fs::last_write_time(a, ea) > fs::last_write_time(b, eb);
+        });
+        for (size_t i = keep; i < files.size(); ++i) {
+            boost::system::error_code ec;
+            fs::remove(files[i], ec);
+        }
+    } catch (...) {
+    }
+}
+
+// Dedicated Pollinations generation dialog: prompt + optional reference
+// image (URL or local file), model/resolution/seed/safe controls, optional
+// OpenRouter prompt enhancement with preview, and cancellable background
+// generation (the network/polling work never runs on the GUI thread).
+class PollinationsGenerationDialog : public wxDialog
+{
+public:
+    explicit PollinationsGenerationDialog(wxWindow* parent)
+        : wxDialog(parent, wxID_ANY, _L("Generate 3D Model (Pollinations)"), wxDefaultPosition, wxSize(FromDIP(660), -1),
+                   wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+        , m_cancel_flag(std::make_shared<std::atomic<bool>>(false))
+    {
+        auto* main_sizer = new wxBoxSizer(wxVERTICAL);
+        const auto add_row = [&](wxWindow* control, const wxString& label_text) {
+            auto* row = new wxBoxSizer(wxHORIZONTAL);
+            auto* label = new wxStaticText(this, wxID_ANY, label_text);
+            label->SetMinSize(wxSize(FromDIP(130), -1));
+            row->Add(label, 0, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+            row->Add(control, 1, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+            main_sizer->Add(row, 0, wxEXPAND);
+            return row;
+        };
+
+        m_prompt = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(-1, FromDIP(72)), wxTE_MULTILINE);
+        add_row(m_prompt, _L("Prompt"));
+
+        auto* image_row = new wxBoxSizer(wxHORIZONTAL);
+        auto* image_label = new wxStaticText(this, wxID_ANY, _L("Reference image"));
+        image_label->SetMinSize(wxSize(FromDIP(130), -1));
+        m_image_url = new wxTextCtrl(this, wxID_ANY, wxEmptyString);
+        auto* browse_btn = new wxButton(this, wxID_ANY, _L("Browse..."));
+        image_row->Add(image_label, 0, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+        image_row->Add(m_image_url, 1, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+        image_row->Add(browse_btn, 0, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+        main_sizer->Add(image_row, 0, wxEXPAND);
+        browse_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OnBrowseImage(); });
+
+        m_model = new wxTextCtrl(this, wxID_ANY, wxString::FromUTF8(ai_app_value("pollinations_3d_model").c_str()));
+        add_row(m_model, _L("Model"));
+
+        m_resolution = new wxChoice(this, wxID_ANY);
+        m_resolution->Append(_L("Provider default"));
+        m_resolution->Append(wxString("low"));
+        m_resolution->Append(wxString("medium"));
+        m_resolution->Append(wxString("high"));
+        int resolution_selection = 0;
+        const std::string pref_resolution = ai_app_value("pollinations_resolution");
+        if (pref_resolution == "low") resolution_selection = 1;
+        else if (pref_resolution == "medium") resolution_selection = 2;
+        else if (pref_resolution == "high") resolution_selection = 3;
+        m_resolution->SetSelection(resolution_selection);
+        add_row(m_resolution, _L("Resolution"));
+
+        long seed_value = -1;
+        try {
+            if (!ai_app_value("pollinations_seed").empty())
+                seed_value = std::stol(ai_app_value("pollinations_seed"));
+        } catch (...) {
+            seed_value = -1;
+        }
+        m_seed = new wxSpinCtrl(this, wxID_ANY, wxString::Format("%ld", seed_value), wxDefaultPosition, wxDefaultSize,
+                                wxSP_ARROW_KEYS, -1, 1000000000, static_cast<int>(seed_value));
+        add_row(m_seed, _L("Seed (-1 = random)"));
+
+        m_safe = new wxCheckBox(this, wxID_ANY, _L("Safe content filtering"));
+        m_safe->SetValue(ai_app_value("pollinations_safe") == "true" || ai_app_value("pollinations_safe") == "1");
+        main_sizer->Add(m_safe, 0, wxALL, 6);
+
+        m_enhance = new wxCheckBox(this, wxID_ANY, _L("Enhance prompt with OpenRouter"));
+        m_enhance->SetValue(ai_app_value("ai_creation_enhance_prompt") == "true" || ai_app_value("ai_creation_enhance_prompt") == "1");
+        main_sizer->Add(m_enhance, 0, wxALL, 6);
+
+        auto* preview_label = new wxStaticText(this, wxID_ANY, _L("Enhanced prompt preview:"));
+        main_sizer->Add(preview_label, 0, wxLEFT | wxTOP, 6);
+        m_enhanced_preview = new wxStaticText(this, wxID_ANY, _L("(not generated yet)"));
+        m_enhanced_preview->Wrap(FromDIP(600));
+        main_sizer->Add(m_enhanced_preview, 0, wxLEFT | wxRIGHT | wxBOTTOM, 6);
+
+        m_progress = new wxGauge(this, wxID_ANY, 100, wxDefaultPosition, wxSize(-1, FromDIP(18)));
+        m_progress->SetValue(0);
+        main_sizer->Add(m_progress, 0, wxEXPAND | wxALL, 6);
+
+        m_status = new wxStaticText(this, wxID_ANY, _L("Describe a printable model, optionally add a reference image, then Generate."));
+        m_status->Wrap(FromDIP(600));
+        main_sizer->Add(m_status, 0, wxALL, 6);
+
+        auto* button_row = new wxBoxSizer(wxHORIZONTAL);
+        m_generate_btn = new wxButton(this, wxID_ANY, _L("Generate and Import"));
+        m_cancel_btn = new wxButton(this, wxID_ANY, _L("Cancel Generation"));
+        auto* close_btn = new wxButton(this, wxID_ANY, _L("Close"));
+        m_cancel_btn->Enable(false);
+        button_row->Add(m_generate_btn, 0, wxALL, 4);
+        button_row->Add(m_cancel_btn, 0, wxALL, 4);
+        button_row->AddStretchSpacer();
+        button_row->Add(close_btn, 0, wxALL, 4);
+        main_sizer->Add(button_row, 0, wxEXPAND);
+
+        m_generate_btn->Bind(wxEVT_BUTTON, &PollinationsGenerationDialog::OnGenerate, this);
+        m_cancel_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            m_cancel_flag->store(true);
+            m_status->SetLabel(_L("Cancelling..."));
+        });
+        close_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Close(); });
+        Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
+            if (m_running) {
+                m_cancel_flag->store(true);
+                m_status->SetLabel(_L("Cancelling generation before closing..."));
+                event.Veto();
+                return;
+            }
+            event.Skip();
+        });
+
+        SetSizerAndFit(main_sizer);
+        Centre();
+    }
+
+private:
+    void SetControlsEnabled(bool enabled)
+    {
+        m_prompt->Enable(enabled);
+        m_image_url->Enable(enabled);
+        m_model->Enable(enabled);
+        m_resolution->Enable(enabled);
+        m_seed->Enable(enabled);
+        m_safe->Enable(enabled);
+        m_enhance->Enable(enabled);
+        m_generate_btn->Enable(enabled);
+        m_cancel_btn->Enable(!enabled);
+    }
+
+    void OnBrowseImage()
+    {
+        wxFileDialog picker(this, _L("Choose a reference image"), wxEmptyString, wxEmptyString,
+                            "Images (*.jpg;*.jpeg;*.png;*.webp)|*.jpg;*.jpeg;*.png;*.webp",
+                            wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        if (picker.ShowModal() != wxID_OK)
+            return;
+        const std::string path = std::string(picker.GetPath().ToUTF8().data());
+        try {
+            if (fs::file_size(path) > 4 * 1024 * 1024) {
+                wxMessageBox(_L("Reference image is too large (4 MB limit for inline transfer). Use a smaller image or an image URL."),
+                             _L("Pollinations"), wxOK | wxICON_WARNING, this);
+                return;
+            }
+            std::ifstream input(path, std::ios::binary);
+            if (!input) {
+                wxMessageBox(_L("Cannot read the selected image."), _L("Pollinations"), wxOK | wxICON_ERROR, this);
+                return;
+            }
+            const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            std::string mime = "image/png";
+            const std::string lower_path = ai_lower(path);
+            if (lower_path.size() >= 4 && lower_path.compare(lower_path.size() - 4, 4, ".jpg") == 0) mime = "image/jpeg";
+            else if (lower_path.size() >= 5 && lower_path.compare(lower_path.size() - 5, 5, ".jpeg") == 0) mime = "image/jpeg";
+            else if (lower_path.size() >= 5 && lower_path.compare(lower_path.size() - 5, 5, ".webp") == 0) mime = "image/webp";
+            const std::string encoded = cereal::base64::encode(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+            m_image_url->SetValue(wxString::FromUTF8(("data:" + mime + ";base64," + encoded).c_str()));
+        } catch (const std::exception& exc) {
+            wxMessageBox(wxString::FromUTF8(exc.what()), _L("Pollinations"), wxOK | wxICON_ERROR, this);
+        }
+    }
+
+    void OnGenerate(wxCommandEvent&)
+    {
+        if (m_running)
+            return;
+        const std::string prompt = std::string(m_prompt->GetValue().ToUTF8().data());
+        const std::string image_url = ai_trim(std::string(m_image_url->GetValue().ToUTF8().data()));
+        if (ai_trim(prompt).empty() && image_url.empty()) {
+            wxMessageBox(_L("A prompt or reference image is required."), _L("Pollinations"), wxOK | wxICON_WARNING, this);
+            return;
+        }
+        const bool image_mode = !image_url.empty();
+        Pollinations::Config3D poll_config = Pollinations::ResolvePollinationsConfig(
+            wxGetApp().app_config, image_mode, prompt, image_mode ? std::vector<std::string>{image_url} : std::vector<std::string>{});
+        if (const std::string model = ai_trim(std::string(m_model->GetValue().ToUTF8().data())); !model.empty())
+            poll_config.model = model;
+        const int resolution_selection = m_resolution->GetSelection();
+        if (resolution_selection > 0)
+            poll_config.resolution = std::string(m_resolution->GetStringSelection().ToUTF8().data());
+        poll_config.seed = m_seed->GetValue();
+        poll_config.safe = m_safe->GetValue();
+        poll_config.timeout_seconds = 1200;
+        poll_config.cancel_flag = m_cancel_flag;
+        m_cancel_flag->store(false);
+
+        if (poll_config.api_key.empty()) {
+            wxMessageBox(_L("Pollinations API key is not configured. Set it in Preferences or POLLINATIONS_API_KEY."),
+                         _L("Pollinations"), wxOK | wxICON_ERROR, this);
+            return;
+        }
+
+        const auto resolved_creation = OpenRouter::ResolveFeatureConfig(wxGetApp().app_config, "creation");
+        const bool use_enhance = m_enhance->GetValue() &&
+                                 resolved_creation.decision.provider == OpenRouter::AIProviderKind::OpenRouter;
+        const OpenRouter::Config creation_config = resolved_creation.config;
+
+        m_running = true;
+        SetControlsEnabled(false);
+        m_progress->Pulse();
+        m_status->SetLabel(use_enhance ? _L("Enhancing prompt...") : _L("Requesting generation..."));
+        m_enhanced_preview->SetLabel(_L("(pending)"));
+
+        std::thread([this, prompt, poll_config, creation_config, use_enhance]() mutable {
+            const auto set_status = [this](const std::string& text) {
+                CallAfter([this, text]() {
+                    if (!m_running && text.find("Waiting") == std::string::npos)
+                        return;
+                    m_status->SetLabel(wxString::FromUTF8(text.c_str()));
+                });
+            };
+            std::string effective_prompt = prompt;
+            if (use_enhance && !ai_trim(prompt).empty()) {
+                std::string enhance_error;
+                enhance_prompt_with_openrouter(effective_prompt, enhance_error, creation_config, true);
+                const std::string preview = effective_prompt;
+                CallAfter([this, preview]() { m_enhanced_preview->SetLabel(wxString::FromUTF8(preview.c_str())); });
+            } else if (use_enhance) {
+                CallAfter([this]() { m_enhanced_preview->SetLabel(_L("(image-to-3D: no prompt to enhance)")); });
+            }
+            poll_config.prompt = effective_prompt.empty() ? std::string("Reference image 3D model") : effective_prompt;
+            poll_config.on_status = set_status;
+
+            Pollinations::Result3D result = Pollinations::Generate3D(poll_config);
+            if (result.async_pending && !result.output_url.empty() && !m_cancel_flag->load())
+                result = Pollinations::Poll3D(poll_config, result.output_url);
+
+            std::string final_error;
+            fs::path target_path;
+            bool ok = false;
+            if (m_cancel_flag->load()) {
+                final_error = "Generation cancelled.";
+            } else if (!result.success || result.body.empty()) {
+                final_error = Pollinations::ScrubSecret(result.error.empty() ? "Pollinations returned no generated model." : result.error, poll_config.api_key);
+            } else if (!Pollinations::IsGlb(result.body)) {
+                final_error = "Pollinations returned output, but it is not a valid GLB 2.0 model. Nothing was imported.";
+            } else {
+                try {
+                    const fs::path dir = fs::path(data_dir()) / "cache" / "ai-generated-models";
+                    fs::create_directories(dir);
+                    target_path = dir / fs::unique_path("pollinations-%%%%%%%%.glb");
+                    std::ofstream output(target_path.string(), std::ios::binary | std::ios::trunc);
+                    if (!output) {
+                        final_error = "Cannot create a generated model file.";
+                    } else {
+                        output.write(result.body.data(), static_cast<std::streamsize>(result.body.size()));
+                        output.close();
+                        if (!output) {
+                            final_error = "Cannot write generated model output.";
+                        } else {
+                            prune_ai_generated_models(dir);
+                            ok = true;
+                        }
+                    }
+                } catch (const std::exception& exc) {
+                    final_error = exc.what();
+                }
+            }
+
+            CallAfter([this, ok, final_error, target_path]() {
+                m_running = false;
+                m_progress->SetValue(0);
+                SetControlsEnabled(true);
+                if (!ok) {
+                    m_status->SetLabel(wxString::FromUTF8(final_error.c_str()));
+                    if (!final_error.empty() && final_error != "Generation cancelled.")
+                        wxMessageBox(wxString::FromUTF8(final_error.c_str()), _L("Pollinations 3D Generation Failed"), wxOK | wxICON_ERROR, this);
+                    return;
+                }
+                Plater* plater = wxGetApp().plater();
+                if (plater == nullptr) {
+                    m_status->SetLabel(_L("Generated model saved, but Plater is unavailable to import it."));
+                    return;
+                }
+                const size_t objects_before = wxGetApp().model().objects.size();
+                Plater::TakeSnapshot snapshot(plater, std::string("Pollinations 3D Generation"));
+                wxArrayString paths;
+                paths.Add(wxString::FromUTF8(target_path.string().c_str()));
+                if (!plater->load_files(paths)) {
+                    m_status->SetLabel(_L("Generated GLB could not be imported."));
+                    wxMessageBox(_L("Generated GLB could not be imported."), _L("Pollinations 3D Generation Failed"), wxOK | wxICON_ERROR, this);
+                    return;
+                }
+                plater->update();
+                std::string info = "Generated model imported. Saved to " + target_path.string();
+                if (wxGetApp().model().objects.size() > objects_before) {
+                    try {
+                        ModelObject* imported = wxGetApp().model().objects[objects_before];
+                        if (imported != nullptr && !imported->instances.empty()) {
+                            const Vec3d size = imported->instance_bounding_box(0).size();
+                            info += " Size (mm): " + std::to_string(size.x()) + " x " + std::to_string(size.y()) + " x " + std::to_string(size.z()) + ".";
+                        }
+                    } catch (...) {
+                    }
+                }
+                m_status->SetLabel(wxString::FromUTF8(info.c_str()));
+            });
+        }).detach();
+    }
+
+    wxTextCtrl* m_prompt = nullptr;
+    wxTextCtrl* m_image_url = nullptr;
+    wxTextCtrl* m_model = nullptr;
+    wxChoice* m_resolution = nullptr;
+    wxSpinCtrl* m_seed = nullptr;
+    wxCheckBox* m_safe = nullptr;
+    wxCheckBox* m_enhance = nullptr;
+    wxStaticText* m_enhanced_preview = nullptr;
+    wxGauge* m_progress = nullptr;
+    wxStaticText* m_status = nullptr;
+    wxButton* m_generate_btn = nullptr;
+    wxButton* m_cancel_btn = nullptr;
+    std::shared_ptr<std::atomic<bool>> m_cancel_flag;
+    bool m_running = false;
+};
+
+void run_pollinations_model_generation()
+{
+    auto* cfg = wxGetApp().app_config;
+    const auto decision = Slic3r::OpenRouter::DecideAIProvider(
+        "cloud",
+        cfg != nullptr ? cfg->get("ai_cloud_provider") : std::string(),
+        cfg != nullptr ? cfg->get("ai_provider") : std::string());
+    if (decision.provider == Slic3r::OpenRouter::AIProviderKind::Disabled) {
+        wxMessageBox(_L("AI features are disabled by the current provider settings."),
+                     _L("Pollinations"), wxOK | wxICON_INFORMATION, wxGetApp().mainframe);
+        return;
+    }
+    PollinationsGenerationDialog dialog(wxGetApp().mainframe);
+    dialog.ShowModal();
+}
+
+} // namespace
 
 // Forward declarations for MixedFilament <-> Dialog mapping helpers.
 namespace {
@@ -6492,6 +6951,8 @@ struct Plater::priv
     void select_next_view_3D();
     void select_brim_ears();
     void select_ai_cloud_service();
+    void select_ai_recommendations();
+    void select_ai_generation();
 
     bool is_preview_shown() const { return current_panel == preview; }
     bool is_preview_loaded() const { return preview->is_loaded(); }
@@ -7467,6 +7928,7 @@ Plater::priv::priv(Plater* q, MainFrame* main_frame)
         view3D_canvas->Bind(EVT_GLVIEWTOOLBAR_ASSEMBLE, [q](SimpleEvent&) { q->select_view_3D("Assemble"); });
         view3D_canvas->Bind(EVT_GLVIEWTOOLBAR_BRIM_EARS, [q](SimpleEvent&) { q->select_brim_ears(); });
         view3D_canvas->Bind(EVT_GLVIEWTOOLBAR_AI_CLOUD_SERVICE, [q](SimpleEvent&) { q->select_ai_cloud_service(); });
+        view3D_canvas->Bind(EVT_GLVIEWTOOLBAR_AI_GENERATE_3D, [q](SimpleEvent&) { q->select_ai_generation(); });
         // preview also send these events
         // preview_canvas->Bind(EVT_GLTOOLBAR_SLICE_PLATE, &priv::on_action_slice_plate, this);
         // preview_canvas->Bind(EVT_GLTOOLBAR_PRINT_PLATE, &priv::on_action_print_plate, this);
@@ -8022,21 +8484,76 @@ void Plater::priv::select_brim_ears() {
     mng.open_gizmo(Slic3r::GUI::GLGizmosManager::EType::BrimEars);
 }
 
+void Plater::priv::select_ai_recommendations()
+{
+    AppConfig* cfg = wxGetApp().app_config;
+    const auto decision = Slic3r::OpenRouter::DecideAIProvider(
+        "cloud",
+        cfg != nullptr ? cfg->get("ai_cloud_provider") : std::string(),
+        cfg != nullptr ? cfg->get("ai_provider") : std::string());
+    if (decision.provider == Slic3r::OpenRouter::AIProviderKind::Disabled) {
+        // Explicitly disabled means no cloud fallback and no login redirect.
+        return;
+    }
+    if (decision.provider == Slic3r::OpenRouter::AIProviderKind::Pollinations) {
+        wxMessageBox(_L("Pollinations is the generation provider, not a recommendations provider. Use the "Generate 3D model" toolbar button to create a model."),
+                     _L("AI"), wxOK | wxICON_INFORMATION, wxGetApp().mainframe);
+        return;
+    }
+
+    if (decision.provider == Slic3r::OpenRouter::AIProviderKind::OpenRouter) {
+        // API-key providers replace only Creality cloud AI; no Creality account
+        // or cloud-token validation is required on this path.
+        AICloudService::getInstance()->run();
+    } else if (decision.provider == Slic3r::OpenRouter::AIProviderKind::Creality) {
+        if (!Slic3r::GUI::wxGetApp().is_login()) {
+            wxGetApp().swith_community_sub_page("login");
+        } else {
+            CommunicateWithCXCloud commWithCXCloud;
+            std::vector<UserProfileListItem> vtUserProfileListItem;
+            commWithCXCloud.getUserProfileList(vtUserProfileListItem);
+            if (!CXCloudDataCenter::getInstance().isTokenValid()) {
+                wxGetApp().mainframe->select_tab(MainFrame::tpHome);
+                wxGetApp().swith_community_sub_page("token_expired");
+            } else {
+                AICloudService::getInstance()->run();
+            }
+        }
+    } else {
+        wxMessageBox(wxString::FromUTF8(("Unknown AI provider: " + decision.effective_raw + ". Choose creality, openrouter, pollinations, or disabled.").c_str()),
+                     _L("AI Provider"), wxOK | wxICON_WARNING, wxGetApp().mainframe);
+    }
+}
+
+void Plater::priv::select_ai_generation()
+{
+    AppConfig* cfg = wxGetApp().app_config;
+    const auto decision = Slic3r::OpenRouter::DecideAIProvider(
+        "cloud",
+        cfg != nullptr ? cfg->get("ai_cloud_provider") : std::string(),
+        cfg != nullptr ? cfg->get("ai_provider") : std::string());
+    if (decision.provider == Slic3r::OpenRouter::AIProviderKind::Disabled || !decision.supported) {
+        wxMessageBox(_L("AI features are disabled by the current provider settings."),
+                     _L("AI"), wxOK | wxICON_INFORMATION, wxGetApp().mainframe);
+        return;
+    }
+    run_pollinations_model_generation();
+}
+
 void Plater::priv::select_ai_cloud_service()
 {
-    if (!Slic3r::GUI::wxGetApp().is_login()) {
-        wxGetApp().swith_community_sub_page("login");
-    } else {
-        CommunicateWithCXCloud commWithCXCloud;
-        std::vector<UserProfileListItem> vtUserProfileListItem;
-        commWithCXCloud.getUserProfileList(vtUserProfileListItem);
-        if (!CXCloudDataCenter::getInstance().isTokenValid()) {
-            wxGetApp().mainframe->select_tab(MainFrame::tpHome);
-            wxGetApp().swith_community_sub_page("token_expired");
-        } else {
-            AICloudService::getInstance()->run();
-        }
+    // Legacy toolbar entry: with Pollinations selected it historically meant
+    // "generate"; keep that meaning, otherwise it is recommendations.
+    AppConfig* cfg = wxGetApp().app_config;
+    const auto decision = Slic3r::OpenRouter::DecideAIProvider(
+        "cloud",
+        cfg != nullptr ? cfg->get("ai_cloud_provider") : std::string(),
+        cfg != nullptr ? cfg->get("ai_provider") : std::string());
+    if (decision.provider == Slic3r::OpenRouter::AIProviderKind::Pollinations) {
+        run_pollinations_model_generation();
+        return;
     }
+    select_ai_recommendations();
 }
 
 void Plater::priv::check_gcode_path_contain_in_bed(int plate_index)
@@ -20899,6 +21416,8 @@ void Plater::select_view(const std::string& direction) { p->select_view(directio
 void Plater::select_view_3D(const std::string& name, bool no_slice) { p->select_view_3D(name, no_slice); }
 void Plater::select_brim_ears() { p->select_brim_ears(); }
 void Plater::select_ai_cloud_service() { p->select_ai_cloud_service(); }
+void Plater::select_ai_recommendations() { p->select_ai_recommendations(); }
+void Plater::select_ai_generation() { p->select_ai_generation(); }
 
 void Plater::reload_paint_after_background_process_apply() { p->preview->set_reload_paint_after_background_process_apply(true); }
 

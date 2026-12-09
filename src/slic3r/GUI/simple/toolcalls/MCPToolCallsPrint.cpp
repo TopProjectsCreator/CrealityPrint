@@ -16,15 +16,29 @@ namespace Slic3r {
 namespace GUI {
 namespace {
 
+bool JsonBoolField(const json& args, const char* key)
+{
+    return args.is_object() && args.contains(key) && args.at(key).is_boolean() && args.at(key).get<bool>();
+}
+
+bool ConfirmDirectPrint()
+{
+    // A model-supplied safety_confirmed / skip_local_confirmation / dispatch_mode
+    // flag cannot bypass this separate native check.
+    const int answer = wxMessageBox(
+        _L("Physical safety check: confirm the print area is clear, filament/nozzle/bed are correct, printer is idle, and printing should start."),
+        _L("Confirm print start"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, wxGetApp().mainframe);
+    return answer == wxYES;
+}
+
 bool ShouldDirectStartPrint(const json& args)
 {
     if (!args.is_object())
         return false;
-
-    const std::string dispatch_mode = args.value("dispatch_mode", std::string());
-    return args.value("direct_start_print", false) ||
-           args.value("skip_local_confirmation", false) ||
-           dispatch_mode == "host_direct_start";
+    const bool requested = JsonBoolField(args, "direct_start_print"); // no implicit start, no alternate bypass flags
+    if (!requested)
+        return false;
+    return ConfirmDirectPrint(); // native confirmation, never model-supplied confirmation
 }
 
 } // namespace

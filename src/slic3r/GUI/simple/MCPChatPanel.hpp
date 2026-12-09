@@ -135,6 +135,11 @@ private:
     void HandleCxAgentStatusChanged(const Bridge::CxAgentClientBridge::StatusSnapshot& status);
     void HandleSAgentMqttStatusChanged(const Bridge::SAgentMqttBridge::StatusSnapshot& status);
     void HandleCxAgentChatRequest(const nlohmann::json& data);
+    void RunOpenRouterChatRequest(const std::string& request_id, const std::string& session_id, const std::string& message, const nlohmann::json& context);
+    void CancelOpenRouterChat(const std::string& session_id);
+    void ClearOpenRouterSession(const std::string& session_id);
+    void OnPrintMonitorTimer(wxTimerEvent& evt);
+    void UpdatePrintMonitorTimer();
     void HandleCxAgentConfirmTaskRequest(const nlohmann::json& data);
     void HandleCxAgentListSessionsRequest(const nlohmann::json& data);
     void HandleCxAgentGetTaskRequest(const nlohmann::json& data);
@@ -191,6 +196,9 @@ private:
     nlohmann::json m_pending_parameter_diff = nlohmann::json::object();
     wxTimer       m_scene_update_timer;
     wxTimer       m_scheduled_refresh_timer;
+    wxTimer       m_print_monitor_timer;
+    bool          m_print_monitor_inflight = false;
+    long long     m_last_print_monitor_notify_sec = 0;
     bool          m_page_loaded  = false;
     bool          m_js_ready     = false;
     std::atomic<bool> m_shutting_down { false };

@@ -10,7 +10,10 @@
 
 #include <wx/dialog.h>
 #include <wx/choicebk.h>
+#include <atomic>
+#include <functional>
 #include <list>
+#include <memory>
 
 #include "Widgets/TextInput.hpp"
 #include "Widgets/Label.hpp"
@@ -133,6 +136,11 @@ public:
 private:
     void on_cancel_btn_clicked(wxEvent&);
 
+public:
+    // Invoked when the user cancels, before the modal closes, so the owner
+    // can flag in-flight provider requests for cancellation.
+    std::function<void()> cancel_callback;
+
 private:
     wxStaticText* m_headText = nullptr; 
     ProgressBar* m_progressBar = nullptr;
@@ -205,6 +213,7 @@ private:
 
     int doSave3mf();
     int doCloudProcess();
+    int doCloudProcessOpenRouter();
     std::string getAIUrl();
 
 private:
@@ -230,6 +239,7 @@ private:
 
     std::mutex  m_mutexErrMsg;
     std::string m_errMsg = "";
+    std::shared_ptr<std::atomic<bool>> m_openrouter_cancel;
     std::string m_host;
     std::mutex  m_mutexHost;
 

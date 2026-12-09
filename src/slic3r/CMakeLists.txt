@@ -681,6 +681,17 @@ set(SLIC3R_GUI_SOURCES
     GUI/GCodeRenderer/LegacyRenderer.hpp
     GUI/GCodeRenderer/LegacyRenderer.cpp
     Utils/Http.cpp
+    Utils/OpenRouterClient.cpp
+    Utils/OpenRouterClient.hpp
+    Utils/OpenRouterChatAgent.cpp
+    Utils/OpenRouterChatAgent.hpp
+    Utils/OpenRouterValidation.cpp
+    Utils/OpenRouterValidation.hpp
+    Utils/AIHttpUtils.hpp
+    Utils/PollinationsClient.cpp
+    Utils/PollinationsClient.hpp
+    Utils/SecretStore.cpp
+    Utils/SecretStore.hpp
     Utils/Http.hpp
     Utils/DeviceTlsPolicy.cpp
     Utils/DeviceTlsPolicy.hpp
@@ -1016,7 +1027,25 @@ if (HAS_IMATISTL)
     endif()
 endif()
 if(WIN32)
-    target_link_libraries(libslic3r_gui iphlpapi)
+    target_link_libraries(libslic3r_gui advapi32 iphlpapi)
+elseif(APPLE)
+    find_library(SECURITY_FRAMEWORK Security REQUIRED)
+    find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+    target_link_libraries(libslic3r_gui ${SECURITY_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
+elseif(UNIX)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBSECRET QUIET libsecret-1)
+        if(LIBSECRET_FOUND)
+            target_compile_definitions(libslic3r_gui PRIVATE CREALITY_USE_LIBSECRET=1)
+            target_include_directories(libslic3r_gui PRIVATE ${LIBSECRET_INCLUDE_DIRS})
+            target_link_directories(libslic3r_gui PRIVATE ${LIBSECRET_LIBRARY_DIRS})
+            target_link_libraries(libslic3r_gui ${LIBSECRET_LIBRARIES})
+            if(LIBSECRET_CFLAGS_OTHER)
+                target_compile_options(libslic3r_gui PRIVATE ${LIBSECRET_CFLAGS_OTHER})
+            endif()
+        endif()
+    endif()
 endif()
 
 

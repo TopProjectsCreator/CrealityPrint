@@ -3,6 +3,10 @@ get_filename_component(_TEST_NAME ${CMAKE_CURRENT_LIST_DIR} NAME)
 add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests_main.cpp
     test_wipe_tower_preview_worker.cpp
+    openrouter_client_tests.cpp
+    pollinations_client_tests.cpp
+    openrouter_chat_agent_tests.cpp
+    openrouter_validation_tests.cpp
     )
 
 target_link_libraries(${_TEST_NAME}_tests test_common libslic3r_gui libslic3r)

@@ -1,5 +1,8 @@
 #include "SlicerBridge.hpp"
 
+#include "slic3r/Utils/AIHttpUtils.hpp"
+
+#include <algorithm>
 #include <boost/log/trivial.hpp>
 #include <cctype>
 #include <sstream>
@@ -8,6 +11,34 @@
 using json = nlohmann::json;
 
 namespace {
+
+json redact_json_for_log(json value)
+{
+    if (value.is_array()) {
+        for (auto& item : value)
+            item = redact_json_for_log(item);
+        return value;
+    }
+    if (!value.is_object()) {
+        // Scrub any bearer-style credential echoed inside string values, not
+        // just values under sensitive-looking keys.
+        return value.is_string() ? json(AIHttp::ScrubSecretText(value.get<std::string>(), "")) : value;
+    }
+    json out = json::object();
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        std::string key = it.key();
+        std::string lowered = key;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        const bool sensitive = lowered.find("api_key") != std::string::npos ||
+                               lowered.find("password") != std::string::npos ||
+                               lowered.find("secret") != std::string::npos ||
+                               lowered.find("token") != std::string::npos ||
+                               lowered.find("authorization") != std::string::npos ||
+                               lowered.find("bearer") != std::string::npos;
+        out[key] = sensitive ? json("[REDACTED]") : redact_json_for_log(it.value());
+    }
+    return out;
+}
 
 std::string trim_copy(const std::string& value)
 {
@@ -335,7 +366,9 @@ std::string SlicerBridge::GenerateSystemPrompt() const
 
 json SlicerBridge::Execute(const std::string& action_id, const json& params)
 {
-    BOOST_LOG_TRIVIAL(info) << "[SlicerBridge] Execute: action_id=" << action_id << " params=" << params.dump();
+    std::string safe_params_log;
+    try { safe_params_log = redact_json_for_log(params).dump(512, ' ', false, json::error_handler_t::replace); } catch (...) { safe_params_log = "[unrenderable]"; }
+    BOOST_LOG_TRIVIAL(info) << "[SlicerBridge] Execute: action_id=" << action_id << " params=" << safe_params_log;
     auto it = m_executors.find(action_id);
     if (it == m_executors.end()) {
         BOOST_LOG_TRIVIAL(warning) << "[SlicerBridge] Unknown action: " << action_id;
@@ -345,8 +378,14 @@ json SlicerBridge::Execute(const std::string& action_id, const json& params)
 
     try {
         BOOST_LOG_TRIVIAL(info) << "[SlicerBridge] Execute: " << action_id
-                                << " params=" << params.dump();
+                                << " params=" << safe_params_log;
         json result = it->second(params);
+        if (!result.is_object()) {
+            json scalar_result = result;
+            result = json::object();
+            result["success"] = scalar_result;
+            result["result"] = scalar_result;
+        }
         result["action"] = action_id;
         return result;
     } catch (const std::exception& e) {

@@ -124,6 +124,10 @@ public:
     wxBoxSizer *create_item_button(wxString title, wxString title2, wxWindow *parent, wxString tooltip, wxString tooltip2, std::function<void()> onclick, bool button_on_left = false);
     wxBoxSizer* create_item_downloads(wxWindow* parent);
     wxBoxSizer *create_item_input(wxString title, wxString title2, wxWindow *parent, wxString tooltip, std::string param, std::function<void(wxString)> onchange = {});
+    wxBoxSizer *create_item_ai_input(wxString title, wxWindow *parent, wxString tooltip, std::string param, bool secret = false);
+    wxBoxSizer *create_item_ai_choice(wxString title, wxWindow *parent, wxString tooltip, std::string param, std::vector<wxString> options, const wxString& inherit_label = wxEmptyString);
+    wxBoxSizer *create_item_ai_models_button(wxWindow *parent);
+    void show_openrouter_models_dialog(wxWindow *parent);
     wxBoxSizer *create_item_backup_input(wxString title, wxWindow *parent, wxString tooltip, std::string param);
     wxBoxSizer *create_item_multiple_combobox(
         wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string parama, std::vector<wxString> vlista, std::vector<wxString> vlistb);

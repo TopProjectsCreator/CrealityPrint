@@ -1,4 +1,6 @@
 #include "slic3r/GUI/simple/MCPChatPanel.hpp"
+#include "slic3r/Utils/OpenRouterClient.hpp"
+#include "slic3r/Utils/SecretStore.hpp"
 #include "slic3r/GUI/simple/toolcalls/MCPToolCallsCommon.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/MainFrame.hpp"
@@ -17,7 +19,9 @@
 #include <boost/log/trivial.hpp>
 
 #include <fstream>
+#include <thread>
 #include <utility>
+#include <set>
 #include <vector>
 
 
@@ -667,6 +671,88 @@ void MCPChatPanel::RegisterAllHandlers()
     RegisterHandler("cxagent_chat", [this](const json& d) {
         HandleCxAgentChatRequest(d);
     });
+    RegisterHandler("openrouter_print_monitor", [this](const json& d) {
+        const std::string request_id = d.is_object() && d.contains("request_id") && d.at("request_id").is_string() ? d.at("request_id").get<std::string>() : "";
+        auto send_error = [this, request_id](const std::string& message) {
+            SendCommandToJS("openrouter_print_monitor_error", {{"request_id", request_id}, {"message", message}});
+        };
+
+        const auto resolved = Slic3r::OpenRouter::ResolveFeatureConfig(wxGetApp().app_config, "print_monitor");
+        if (resolved.decision.provider == Slic3r::OpenRouter::AIProviderKind::Disabled) {
+            send_error("Print monitor provider is disabled.");
+            return;
+        }
+        if (resolved.decision.provider != Slic3r::OpenRouter::AIProviderKind::OpenRouter || !resolved.decision.supported) {
+            send_error(resolved.decision.reason.empty() ? "Select OpenRouter for print monitoring." : resolved.decision.reason);
+            return;
+        }
+
+        std::string image;
+        if (d.is_object() && d.contains("image_data_url") && d.at("image_data_url").is_string())
+            image = d.at("image_data_url").get<std::string>();
+        if (image.empty() && d.is_object() && d.contains("image_url") && d.at("image_url").is_string())
+            image = d.at("image_url").get<std::string>();
+        if (image.empty()) { send_error("image_data_url or image_url is required."); return; }
+
+        Slic3r::OpenRouter::Config config = resolved.config;
+        config.timeout_seconds = 60;
+        json print_state = json::object();
+        if (d.is_object() && d.contains("print_state") && d.at("print_state").is_object())
+            print_state = d.at("print_state");
+
+        // Analysis is blocking network I/O: keep it off the GUI thread and
+        // report through the same JS commands as before.
+        std::thread([this, request_id, image, print_state, config]() {
+            std::string error;
+            json analysis = json::object();
+            bool ok = false;
+            try {
+                const auto response = Slic3r::OpenRouter::AnalyzePrintFailure(config, image, print_state);
+                if (!response.success) {
+                    error = response.error.empty() ? "Print monitoring failed." : response.error;
+                } else if (!response.refusal.empty()) {
+                    error = "OpenRouter refused print monitoring.";
+                } else if (response.finish_reason == "length") {
+                    error = "Print-monitor output was truncated.";
+                } else {
+                    ok = Slic3r::OpenRouter::ParsePrintMonitorAnalysisText(response.content, analysis, error);
+                }
+            } catch (const std::exception& exc) {
+                error = exc.what();
+            } catch (...) {
+                error = "Unknown print monitor error";
+            }
+            error = Slic3r::OpenRouter::ScrubSecret(error, config.api_key);
+            CallAfter([this, request_id, ok, analysis, error]() {
+                if (m_shutting_down.load())
+                    return;
+                if (!ok) {
+                    SendCommandToJS("openrouter_print_monitor_error", {{"request_id", request_id}, {"message", error}});
+                    return;
+                }
+                SendCommandToJS("openrouter_print_monitor_response", {{"request_id", request_id}, {"analysis", analysis}});
+            });
+        }).detach();
+    });
+    RegisterHandler("openrouter_cancel_chat", [this](const json& d) {
+        const std::string session_id = d.value("session_id", m_cxagent_session_id);
+        CancelOpenRouterChat(session_id);
+        SendCommandToJS("openrouter_chat_cancelled", {{"request_id", d.value("request_id", std::string())}, {"session_id", session_id}});
+    });
+    RegisterHandler("openrouter_clear_session", [this](const json& d) {
+        const std::string session_id = d.value("session_id", m_cxagent_session_id);
+        ClearOpenRouterSession(session_id);
+        SendCommandToJS("openrouter_session_cleared", {{"request_id", d.value("request_id", std::string())}, {"session_id", session_id}});
+    });
+    RegisterHandler("openrouter_new_session", [this](const json& d) {
+        const std::string previous = d.value("session_id", m_cxagent_session_id);
+        if (!previous.empty())
+            ClearOpenRouterSession(previous);
+        m_cxagent_session_id.clear();
+        const std::string fresh = EnsureCxAgentSessionId();
+        SendCommandToJS("openrouter_session_created", {{"request_id", d.value("request_id", std::string())}, {"session_id", fresh}});
+    });
+
     RegisterHandler("cxagent_confirm_task", [this](const json& d) {
         HandleCxAgentConfirmTaskRequest(d);
     });

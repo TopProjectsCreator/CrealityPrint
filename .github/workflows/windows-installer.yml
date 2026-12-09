@@ -1,0 +1,162 @@
+name: Windows Installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - openrouter-pollinations-ai
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build NSIS installer
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up MSVC
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Set up CMake
+        shell: pwsh
+        run: |
+          # windows-latest images ship CMake; verify instead of downloading an unpinned action.
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { throw "cmake not found on runner" }
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Download WebView2 runtime installer
+        shell: pwsh
+        run: |
+          $dest = "package/runtime/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+          # Standalone x64 Evergreen WebView2 runtime installer, not the smaller bootstrapper.
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2124701" -OutFile $dest -MaximumRetryCount 3 -RetryIntervalSec 5
+
+      # build_release_vs2022.bat builds dependencies, slicer, localization,
+      # installation output. Keep Creality cloud and printer features intact.
+      - name: Build release
+        shell: cmd
+        run: call build_release_vs2022.bat
+
+      - name: Build and run unit tests
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target slic3rutils_tests
+          if ($LASTEXITCODE -ne 0) { throw "slic3rutils_tests build failed" }
+          $tests = @(Get-ChildItem -Path build -Recurse -Filter slic3rutils_tests.exe -File)
+          if ($tests.Count -eq 0) { throw "slic3rutils_tests.exe was not produced" }
+          & $tests[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw "slic3rutils_tests failed" }
+
+      - name: Create NSIS installer
+        shell: cmd
+        working-directory: build
+        run: cpack -G NSIS -C Release
+
+      - name: Verify installer artifact
+        shell: pwsh
+        run: |
+          $candidates = @(Get-ChildItem -Path build -Filter *.exe -File)
+          $installers = @($candidates | Where-Object { $_.Name -like 'CrealityPrint_*.exe' })
+          if ($installers.Count -eq 0) { throw "No CrealityPrint NSIS installer was produced in build/" }
+          if ($installers.Count -gt 1) { throw "Multiple CrealityPrint NSIS installers were produced: $($installers.FullName -join ', ')" }
+          $installers | ForEach-Object {
+            Write-Host ("Installer: {0} ({1:N0} bytes)" -f $_.FullName, $_.Length)
+            $hash = Get-FileHash -Algorithm SHA256 $_.FullName
+            Write-Host ("SHA256: {0}" -f $hash.Hash)
+            Set-Content -Path "$($_.FullName).sha256" -Value ("{0}  {1}" -f $hash.Hash, $_.Name)
+          }
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrealityPrint-Windows-x64-NSIS
+          path: |
+            build/CrealityPrint_*.exe
+            build/CrealityPrint_*.exe.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  verify-wine-screenshots:
+    name: Verify installer + screenshot under Wine
+    runs-on: ubuntu-latest
+    needs: build-windows
+    timeout-minutes: 45
+    steps:
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: CrealityPrint-Windows-x64-NSIS
+          path: installer
+
+      - name: Install Wine + Xvfb + screenshot tools
+        shell: bash
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y wine wine64 wine32:i386 xvfb scrot psmisc
+
+      - name: Install + launch + capture screenshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p screenshots wineprefix
+          installer="$(find installer -maxdepth 1 -type f -name 'CrealityPrint_*.exe' -print -quit)"
+          test -n "$installer"
+          export WINEPREFIX="$PWD/wineprefix"
+          export WINEARCH=win64
+          wineboot --init
+
+          # Launch smoke test + screenshots. Native Windows testing remains
+          # required for authoritative WebView2, OpenGL, printing, and GUI checks.
+          xvfb-run -a -s "-screen 0 1600x900x24" bash -c '
+            set -euo pipefail
+            wine "$1" /S
+            sleep 5
+            mkdir -p screenshots
+            scrot screenshots/01-installer-or-desktop.png || true
+
+            app="$(find "$WINEPREFIX/drive_c" -maxdepth 5 -type f -iname CrealityPrint.exe -print -quit 2>/dev/null || true)"
+            if [ -z "$app" ]; then
+              scrot screenshots/02-no-app-found.png || true
+              echo "CrealityPrint.exe was not found after installation" > screenshots/no-app-found.txt
+              echo "CrealityPrint.exe was not found after installation" >&2
+              exit 1
+            fi
+
+            wine "$app" > wine-app.log 2>&1 &
+            app_pid=$!
+            sleep 30
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              scrot screenshots/02-app-exited.png || true
+              echo "CrealityPrint.exe exited before screenshots" >&2
+              find screenshots -maxdepth 1 -type f -print
+              cat wine-app.log || true
+              exit 1
+            fi
+            scrot screenshots/02-app-launch.png || true
+            scrot screenshots/03-app-launch-later.png || true
+            kill "$app_pid" 2>/dev/null || true
+            pkill -f CrealityPrint.exe 2>/dev/null || true
+          ' _ "$PWD/$installer"
+
+          find screenshots -maxdepth 1 -type f -print
+
+      - name: Upload screenshots + logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrealityPrint-Wine-Screenshots
+          path: |
+            screenshots/**
+            wine-app.log
+          if-no-files-found: warn
