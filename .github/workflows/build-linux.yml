@@ -45,7 +45,7 @@ jobs:
 
       - name: Install system dependencies
         shell: bash
-        run: sudo ./BuildLinux.sh -u
+        run: sudo bash ./BuildLinux.sh -u
 
       - name: Cache deps install prefix
         id: deps-cache
@@ -59,7 +59,7 @@ jobs:
       - name: Build dependencies (cached)
         if: steps.deps-cache.outputs.cache-hit != 'true'
         shell: bash
-        run: ./BuildLinux.sh -dr
+        run: bash ./BuildLinux.sh -dr
 
       - name: Configure CrealityPrint (Release, static deps)
         shell: bash
@@ -81,7 +81,7 @@ jobs:
 
       - name: Prepare resources (gettext)
         shell: bash
-        run: ./run_gettext.sh
+        run: bash ./run_gettext.sh
 
       - name: Verify modified features are in the binary
         shell: bash
