@@ -45,7 +45,7 @@ jobs:
 
       - name: Install system dependencies
         shell: bash
-        run: sudo bash ./BuildLinux.sh -u
+        run: sudo apt-get update && sudo apt-get install -y bc && sudo bash ./BuildLinux.sh -u
 
       - name: Cache deps install prefix
         id: deps-cache
@@ -59,7 +59,15 @@ jobs:
       - name: Build dependencies (cached)
         if: steps.deps-cache.outputs.cache-hit != 'true'
         shell: bash
-        run: bash ./BuildLinux.sh -dr
+        # Direct deps superbuild (same commands BuildLinux.sh -d runs, minus its
+        # distribution/ram/gtk pre-checks, which failed instantly on the runner).
+        run: |
+          set -x
+          cmake --version
+          ninja --version
+          mkdir -p deps/build
+          cmake -S deps -B deps/build -G Ninja -DDESTDIR="${GITHUB_WORKSPACE}/deps/build/destdir" -DDEP_WX_GTK3=ON
+          cmake --build deps/build
 
       - name: Configure CrealityPrint (Release, static deps)
         shell: bash
