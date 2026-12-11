@@ -1,0 +1,110 @@
+name: Build Linux (modified)
+
+# Builds the modified CrealityPrint (master) on GitHub-hosted runners so the
+# build keeps running while no local machine/Codespace is on, and downloads
+# back as a single artifact instead of a ~1GB local build tree.
+# Deps (wxWidgets 3.3, OpenVDB, OSS SDK, ...) are built once via the repo's
+# own deps system and cached; subsequent src-only changes reuse the cache.
+
+# Manual-only on purpose: limits Actions usage (no auto-run on every push).
+# Start it explicitly: gh workflow run build-linux.yml --ref master
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build CrealityPrint Linux x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      # 4-core / 16GB runner: cap parallelism so heavy TUs (-O2) don't OOM.
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: 'true'
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h . | tail -1
+
+      - name: Install system dependencies
+        shell: bash
+        run: sudo ./BuildLinux.sh -u
+
+      - name: Cache deps install prefix
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: deps/build/destdir
+          key: ubuntu-24.04-creality-deps-${{ hashFiles('deps/**', '.github/workflows/build-linux.yml', 'linux.d/debian2') }}
+          restore-keys: |
+            ubuntu-24.04-creality-deps-
+
+      - name: Build dependencies (cached)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: ./BuildLinux.sh -dr
+
+      - name: Configure CrealityPrint (Release, static deps)
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/deps/build/destdir/usr/local" \
+            -DSLIC3R_STATIC=1 \
+            -DORCA_TOOLS=ON \
+            -DGENERATE_ORCA_HEADER=0 \
+            -DENABLE_BREAKPAD=ON \
+            -DBBL_RELEASE_TO_PUBLIC=1 \
+            -DBBL_INTERNAL_TESTING=0 \
+            -DUPDATE_ONLINE_MACHINES=1 \
+            -DSLIC3R_GTK=3
+
+      - name: Build CrealityPrint
+        shell: bash
+        run: cmake --build build --target CrealityPrint
+
+      - name: Prepare resources (gettext)
+        shell: bash
+        run: ./run_gettext.sh
+
+      - name: Verify modified features are in the binary
+        shell: bash
+        run: |
+          for s in MCPChatPanel OpenRouterChatAgent SlicerBridge; do
+            if strings build/src/CrealityPrint | grep -q "$s"; then
+              echo "OK $s"
+            else
+              echo "MISSING $s"
+              exit 1
+            fi
+          done
+
+      - name: Package binary + resources
+        shell: bash
+        run: |
+          mkdir -p pkg
+          cp build/src/CrealityPrint pkg/
+          cp -a build/resources pkg/ 2>/dev/null || cp -a resources pkg/
+          cp -a build/src/*.so* pkg/ 2>/dev/null || true
+          tar czf CrealityPrint-linux-x86_64.tar.gz -C pkg .
+          ls -lh CrealityPrint-linux-x86_64.tar.gz pkg/CrealityPrint
+          sha256sum CrealityPrint-linux-x86_64.tar.gz
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrealityPrint-linux-x86_64-${{ github.sha }}
+          path: CrealityPrint-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 30
