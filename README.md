@@ -194,3 +194,18 @@ Creality Print includes a pressure advance calibration pattern test adapted from
 The bambu networking plugin is based on non-free libraries from Bambulab. It is optional to the Creality Print and provides extended functionalities for Bambulab printer users.
 
 test
+
+## Modified fork: Linux build via GitHub Actions
+
+This fork's `master` carries local modifications. To build them without a
+local build tree, push a tag and download the artifact:
+
+```bash
+git tag modified-build-v2
+git push origin modified-build-v2
+```
+
+Workflow `.github/workflows/build-linux.yml` (manual/tag-only, to limit
+Actions usage) builds on `ubuntu-24.04`, verifies the modified features
+(`MCPChatPanel`, `OpenRouterChatAgent`, `SlicerBridge`) are present in the
+binary, and uploads `CrealityPrint-linux-x86_64.tar.gz` as an artifact.
