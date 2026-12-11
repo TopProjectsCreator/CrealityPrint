@@ -201,8 +201,8 @@ This fork's `master` carries local modifications. To build them without a
 local build tree, push a tag and download the artifact:
 
 ```bash
-git tag modified-build-v3
-git push origin modified-build-v3
+git tag modified-build-v4
+git push origin modified-build-v4
 ```
 
 Workflow `.github/workflows/build-linux.yml` (manual/tag-only, to limit
