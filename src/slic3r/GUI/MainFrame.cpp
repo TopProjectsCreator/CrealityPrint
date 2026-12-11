@@ -1475,6 +1475,7 @@ void MainFrame::show_option(bool show)
             m_print_btn->Hide();
             m_slice_option_btn->Hide();
             m_print_option_btn->Hide();
+            m_export_gcode_btn->Hide();
             Layout();
         }
     } else {
@@ -1483,6 +1484,7 @@ void MainFrame::show_option(bool show)
             m_print_btn->Show();
             m_slice_option_btn->Show();
             m_print_option_btn->Show();
+            m_export_gcode_btn->Show();
             Layout();
         }
     }
@@ -2271,6 +2273,11 @@ wxBoxSizer* MainFrame::create_side_tools()
     m_slice_option_btn = new SideButton(this, "", "sidebutton_dropdown", 0, FromDIP(14));
     m_print_btn = new SideButton(this, _L("Print plate"), "");
     m_print_option_btn = new SideButton(this, "", "sidebutton_dropdown", 0, FromDIP(14));
+    // Dedicated G-code download button. Exporting used to require opening the
+    // Print dropdown and switching the Print button into export mode first,
+    // which made it effectively undiscoverable. This button always exports
+    // the current plate's sliced G-code directly.
+    m_export_gcode_btn = new SideButton(this, _L("Export G-code"), "");
 
     update_side_button_style();
     // m_publish_btn->Hide();
@@ -2280,6 +2287,8 @@ wxBoxSizer* MainFrame::create_side_tools()
     // sizer->Add(FromDIP(15), 0, 0, 0, 0);
     sizer->Add(m_slice_option_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
     sizer->Add(m_slice_btn, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
+    sizer->Add(FromDIP(15), 0, 0, 0, 0);
+    sizer->Add(m_export_gcode_btn, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
     sizer->Add(FromDIP(15), 0, 0, 0, 0);
     sizer->Add(m_print_option_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
     sizer->Add(m_print_btn, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
@@ -2357,6 +2366,14 @@ wxBoxSizer* MainFrame::create_side_tools()
             p->Popup(m_slice_btn);
         }
     );
+
+    m_export_gcode_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        // Save the current plate's G-code directly (same action as
+        // "Export G-code file" in the Print dropdown). Deliberately posts
+        // the export event instead of going through print_plate(), so the
+        // Print button's mode and label are left unchanged.
+        wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_EXPORT_GCODE));
+    });
 
     m_print_option_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event)
         {
@@ -2583,6 +2600,26 @@ bool MainFrame::get_enable_slice_status()
     return enable;
 }
 
+bool MainFrame::get_enable_export_gcode_status()
+{
+    bool enable = true;
+
+    PartPlateList &part_plate_list = m_plater->get_partplate_list();
+    PartPlate *current_plate = part_plate_list.get_curr_plate();
+    bool is_all_plates = wxGetApp().plater()->get_preview_canvas3D()->is_all_plates_selected();
+
+    if (wxGetApp().plater()->only_gcode_mode()) {
+        const wxString& gcode_path = m_plater->get_last_loaded_gcode();
+        enable = gcode_path.Find("/calib/xy_offset/") != wxNOT_FOUND ||
+                 gcode_path.Find("\\calib\\xy_offset\\") != wxNOT_FOUND;
+    } else if (!current_plate->is_slice_result_ready_for_print()) {
+        enable = false;
+    }
+    enable = enable && !is_all_plates;
+
+    return enable;
+}
+
 bool MainFrame::get_enable_print_status(bool is_all_or_any_of_them)
 {
     bool enable = true;
@@ -2608,14 +2645,7 @@ bool MainFrame::get_enable_print_status(bool is_all_or_any_of_them)
     }
     else if (m_print_select == eExportGcode)
     {
-        if (wxGetApp().plater()->only_gcode_mode()) {
-            const wxString& gcode_path = m_plater->get_last_loaded_gcode();
-            enable = gcode_path.Find("/calib/xy_offset/") != wxNOT_FOUND ||
-                     gcode_path.Find("\\calib\\xy_offset\\") != wxNOT_FOUND;
-        } else if (!current_plate->is_slice_result_ready_for_print()) {
-            enable = false;
-        }
-        enable = enable && !is_all_plates;
+        enable = get_enable_export_gcode_status();
     }
     else if (m_print_select == eSendGcode)
     {
@@ -2771,6 +2801,11 @@ void MainFrame::update_side_button_style()
     m_print_option_btn->SetExtraSize(wxSize(FromDIP(10), FromDIP(10)));
     m_print_option_btn->SetIconOffset(FromDIP(2));
     m_print_option_btn->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
+
+    m_export_gcode_btn->SetTextLayout(SideButton::EHorizontalOrientation::HO_Left, FromDIP(15));
+    m_export_gcode_btn->SetCornerRadius(FromDIP(12));
+    m_export_gcode_btn->SetExtraSize(wxSize(FromDIP(38), FromDIP(10)));
+    m_export_gcode_btn->SetMinSize(wxSize(-1, FromDIP(24)));
 }
 
 void MainFrame::update_slice_print_status(SlicePrintEventType event, bool can_slice, bool can_print)
@@ -2802,6 +2837,7 @@ void MainFrame::update_slice_print_status(SlicePrintEventType event, bool can_sl
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" m_slice_select %1%: can_slice= %2%, can_print %3%, enable_slice %4%, enable_print %5% ")%m_slice_select % can_slice %can_print %enable_slice %enable_print;
     m_print_btn->Enable(enable_print);
     m_slice_btn->Enable(enable_slice);
+    m_export_gcode_btn->Enable(can_print && get_enable_export_gcode_status());
     m_slice_enable = enable_slice;
     m_print_enable = enable_print;
     topbar()->EnableUpload3mf();
@@ -2874,6 +2910,7 @@ void MainFrame::on_dpi_changed(const wxRect& suggested_rect)
     m_print_btn->Rescale();
     m_slice_option_btn->Rescale();
     m_print_option_btn->Rescale();
+    m_export_gcode_btn->Rescale();
 
     // update Plater
     wxGetApp().plater()->msw_rescale();

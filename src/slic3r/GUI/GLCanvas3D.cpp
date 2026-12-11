@@ -4544,6 +4544,49 @@ void GLCanvas3D::on_key(wxKeyEvent& evt)
                     }
                 } else if (keyCode == WXK_CONTROL)
                     m_dirty = true;
+                else if (m_canvas_type == CanvasView3D && !wxGetApp().obj_list()->get_object_list_window_focus() &&
+                           (keyCode == WXK_LEFT || keyCode == WXK_RIGHT || keyCode == WXK_UP || keyCode == WXK_DOWN ||
+                            keyCode == WXK_NUMPAD_LEFT || keyCode == WXK_NUMPAD_RIGHT || keyCode == WXK_NUMPAD_UP || keyCode == WXK_NUMPAD_DOWN) &&
+                           (evt.ControlDown() || evt.CmdDown() || m_selection.is_empty())) {
+                    // Onshape-style arrow-key orbiting of the camera in the
+                    // Prepare view: Left/Right orbit horizontally and Up/Down
+                    // vertically, in 15-degree steps (holding the key spins
+                    // via key repeat). Plain arrows keep their object-move
+                    // behaviour while an object is selected; Ctrl/Cmd+arrows
+                    // orbit at any time.
+                    const double step   = 15.0 * PI / 180.0;
+                    double       azimut = 0.0, zenit = 0.0; // screen-space drag deltas, as in on_mouse()
+                    switch (keyCode) {
+                    case WXK_RIGHT:
+                    case WXK_NUMPAD_RIGHT: azimut = step; break;
+                    case WXK_LEFT:
+                    case WXK_NUMPAD_LEFT: azimut = -step; break;
+                    case WXK_DOWN:
+                    case WXK_NUMPAD_DOWN: zenit = step; break;
+                    case WXK_UP:
+                    case WXK_NUMPAD_UP: zenit = -step; break;
+                    default: break;
+                    }
+                    Camera& camera = wxGetApp().plater()->get_camera();
+                    if (wxGetApp().app_config->get_bool("use_free_camera")) {
+                        camera.rotate_local_around_target(Vec3d(zenit, azimut, 0.));
+                    } else {
+                        const bool rotate_limit = current_printer_technology() != ptSLA;
+                        camera.recover_from_free_camera();
+                        Vec3d rotate_target = Vec3d::Zero();
+                        if (!m_selection.is_empty())
+                            rotate_target = m_selection.get_bounding_box().center();
+                        else if (PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate())
+                            rotate_target = plate->get_bounding_box().center();
+                        else
+                            rotate_target = volumes_bounding_box().center();
+                        if (!rotate_target.isZero())
+                            camera.rotate_on_sphere_with_target(azimut, zenit, rotate_limit, rotate_target);
+                        else
+                            camera.rotate_on_sphere(azimut, zenit, rotate_limit);
+                    }
+                    m_dirty = true;
+                }
                 else if (m_gizmos.is_enabled() && !m_selection.is_empty() && m_canvas_type != CanvasAssembleView &&
                          !wxGetApp().obj_list()->get_object_list_window_focus()) {
                     auto _do_rotate = [this](double angle_z_rad) {
@@ -8158,6 +8201,8 @@ void GLCanvas3D::_render_3d_navigator()
                                                 identityMatrix, camDistance, ImVec2(manipulate_xpos, manipulate_ypos),
                                                 ImVec2(manipulate_size, manipulate_size), 0x00101010);
     imgui.pop_bold_font();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", _u8L("Drag to rotate the view. Arrow keys rotate too; Ctrl/Cmd+Arrow rotates with a selection.").c_str());
 
     if (dirty) {
         for (unsigned int c = 0; c < 4; ++c) {

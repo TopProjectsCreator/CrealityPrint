@@ -443,10 +443,12 @@ public:
     SideButton* m_slice_option_btn{ nullptr };
     SideButton* m_print_btn{ nullptr };
     SideButton* m_print_option_btn{ nullptr };
+    SideButton* m_export_gcode_btn{ nullptr };
     mutable bool          m_slice_enable{ true };
     mutable bool          m_print_enable{ true };
     bool get_enable_slice_status();
     bool get_enable_print_status(bool is_all_or_any_of_them = true);
+    bool get_enable_export_gcode_status();
     void  trackEvent(const std::string& event, const std::string& data);
     //BBS
     void update_side_button_style();
