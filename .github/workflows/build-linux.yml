@@ -6,10 +6,15 @@ name: Build Linux (modified)
 # Deps (wxWidgets 3.3, OpenVDB, OSS SDK, ...) are built once via the repo's
 # own deps system and cached; subsequent src-only changes reuse the cache.
 
-# Manual-only on purpose: limits Actions usage (no auto-run on every push).
-# Start it explicitly: gh workflow run build-linux.yml --ref master
+# Controlled starts only, to limit Actions usage (no auto-run on every push):
+#   push a tag `modified-build-v*`  (git tag modified-build-v1 && git push origin modified-build-v1)
+# or use workflow_dispatch in the GitHub UI. Tag pushes do not trigger the
+# repo's Windows build_all workflow, so each build is exactly one run.
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'modified-build-v*'
 
 permissions:
   contents: read
