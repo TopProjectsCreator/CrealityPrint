@@ -45,7 +45,7 @@ jobs:
 
       - name: Install system dependencies
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y bc && sudo bash ./BuildLinux.sh -u
+        run: sudo apt-get update && sudo apt-get install -y bc meson && sudo bash ./BuildLinux.sh -u
 
       - name: Cache deps install prefix
         id: deps-cache
