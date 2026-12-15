@@ -2,6 +2,7 @@
 #include "slic3r/GUI/simple/toolcalls/MCPToolCallsCommon.hpp"
 #include "slic3r/GUI/simple/sendWorkflow/AISendWorkflowService.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/MainFrame.hpp"
 #include "slic3r/GUI/Plater.hpp"
 
 #include <boost/log/trivial.hpp>
